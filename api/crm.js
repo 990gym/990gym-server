@@ -1674,6 +1674,24 @@ async function pushReport(msg) {
 }
 const wonShort = (v) => (v >= 10000 ? `${Math.round(v / 1000) / 10}만원` : `${(v || 0).toLocaleString()}원`);
 const DOW = ['일', '월', '화', '수', '목', '금', '토'];
+// 그날 처리한 연락·할 일: 누가 · 언제 · 결과 (오늘 화면의 '끝낸 일'에서 날짜를 넘겨 본다, 밤 요약에도 한 줄)
+async function doneLog({ date } = {}) {
+  const today = todayKST(), d = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) && date <= today ? date : today;
+  const r = await supabase.from('crm_tasks').select('task_key,member_id,inquiry_id,kind,done_at,done_by,result,method,next_on,auto_closed').gte('done_at', kstStart(d)).lt('done_at', kstStart(addDaysYMD(d, 1))).order('done_at', { ascending: false });
+  if (r.error) throw r.error;
+  const rows = (r.data || []).filter((x) => !x.auto_closed && x.done_by);
+  const mids = [...new Set(rows.map((x) => x.member_id).filter(Boolean))], qids = [...new Set(rows.map((x) => x.inquiry_id).filter(Boolean))];
+  const [ms, qs] = await Promise.all([
+    mids.length ? supabase.from('crm_members').select('id,name').in('id', mids) : { data: [] },
+    qids.length ? supabase.from('crm_inquiries').select('id,name').in('id', qids) : { data: [] },
+  ]);
+  if (ms.error || qs.error) throw ms.error || qs.error;
+  const nm = new Map([...(ms.data || []), ...(qs.data || [])].map((x) => [x.id, x.name]));
+  const items = rows.map((x) => ({ key: x.task_key, member_id: x.member_id, name: nm.get(x.member_id || x.inquiry_id) || '(이름 없음)', action: TASK_LABEL[x.kind] || (x.kind === 'rv' ? '재등록 연락' : x.kind === 'inq' ? '문의 리턴' : '할 일'), method: x.method, result: x.result, next_on: x.next_on, by: x.done_by, at: x.done_at }));
+  const by = {}, res = {};
+  items.forEach((x) => { by[x.by] = (by[x.by] || 0) + 1; const k = CONTACT_RESULTS.find((c) => String(x.result || '').startsWith(c)); if (k) res[k] = (res[k] || 0) + 1; });
+  return [200, { date: d, today, total: items.length, by: Object.entries(by).sort((a, b) => b[1] - a[1]).map(([name, n]) => ({ name, n })), results: res, items }];
+}
 async function dailyReport() {
   const today = todayKST();
   const startISO = new Date(Date.parse(`${today}T00:00:00+09:00`)).toISOString();
@@ -1681,9 +1699,11 @@ async function dailyReport() {
   const sum = pays.reduce((a, p) => a + (p.amount || 0), 0), nNew = pays.filter((p) => p.kind === '신규').length, nRe = pays.filter((p) => p.kind === '재등록').length;
   const open = D.tasks.filter((t) => !t.done).length, doneT = D.doneToday;
   const pct = D.sales.target ? Math.round(D.sales.total / D.sales.target * 100) : null;
+  const [, L] = await doneLog({ date: today });
+  const who = L.by.map((x) => `${x.name} ${x.n}`).join(', '), want = L.results['재등록 의사'];
   const lines = [
     `매출 ${sum.toLocaleString()}원 · 신규 ${nNew} · 재등록 ${nRe}`,
-    `출석 ${D.attendance.today}명 · 할 일 ${doneT}건 처리, ${open}건 남음`,
+    `출석 ${D.attendance.today}명 · 연락 ${L.total}건${who ? ` (${who})` : ''}${want ? ` · 재등록 의사 ${want}` : ''} · ${open}건 남음`,
     `이번 달 ${wonShort(D.sales.total)}${pct != null ? ` (목표의 ${pct}%)` : ''} · 만료 예정 ${D.stages['만료 예정'] || 0}명${D.totals.subFail ? ` · 결제 실패 ${D.totals.subFail}명` : ''}`,
   ];
   return pushReport({ title: `오늘 마감 · ${+today.slice(5, 7)}/${+today.slice(8)}(${DOW[new Date(`${today}T00:00:00Z`).getUTCDay()]})`, body: lines.join('\n'), tag: `report-${today}` });
@@ -2989,7 +3009,7 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 const WRITES = ['checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
