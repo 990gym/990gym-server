@@ -156,21 +156,22 @@ function salesGroup(name, cat) {
   return '기타';
 }
 const MEMBERSHIP = ['헬스', '월구독', 'GX', '기타'];
-// 신규·재등록 기준: 예전에 등록한 적 있으면 재등록. PT는 처음 PT면 신규 (체험 PT 3회 9.9만은 셈에서 뺀다)
+// 신규·재등록 기준: 등록했던 기록이 하나라도 있으면 재등록(PT가 처음이어도), 아무 기록이 없으면 신규. 체험 결제는 늘 신규이고, 체험·락커는 '등록했던 기록'으로 안 센다
 const isTrialPT = (name, price) => salesGroup(name) === 'PT' && (Number(price) === 99000 || /체험/.test(String(name || '')));
 const isAddonName = (name, cat) => cat === '부가' || /락커|운동복|수건/.test(String(name || ''));
 async function regKind(memberId, name, cat, price, beforeDay) {
   if (!memberId) return '신규';
   const isPT = salesGroup(name, cat) === 'PT';
-  if (isPT && isTrialPT(name, price)) return '신규';
+  const isTrial = (n, c, pr) => c === '체험' || /체험/.test(String(n || '')) || isTrialPT(n, pr);
+  if (isTrial(name, cat, price)) return '신규';
   const [ps, mm] = await Promise.all([
     supabase.from('crm_passes').select('product_name,category,price_paid,registered_on,starts_on').eq('member_id', memberId).not('status', 'in', '("무효","환불")'),
     supabase.from('crm_members').select('pt_history').eq('id', memberId).maybeSingle(),
   ]);
   if (ps.error) throw ps.error;
-  const prev = ps.data.filter((x) => !isAddonName(x.product_name, x.category) && !isTrialPT(x.product_name, x.price_paid)
+  const prev = ps.data.filter((x) => !isAddonName(x.product_name, x.category) && !isTrial(x.product_name, x.category, x.price_paid)
     && (!beforeDay || !(x.registered_on || x.starts_on) || (x.registered_on || x.starts_on) < beforeDay));
-  if (isPT) return (mm.data && mm.data.pt_history) || prev.some((x) => salesGroup(x.product_name, x.category) === 'PT') ? '재등록' : '신규';
+  if (isPT && mm.data && mm.data.pt_history) return '재등록';
   return prev.length ? '재등록' : '신규';
 }
 const kstDate = (iso) => new Date(Date.parse(iso) + 9 * 3600e3).toISOString().slice(0, 10);
@@ -710,15 +711,23 @@ async function revenue({ period = 'month' }) {
   nres.data.forEach((m) => { nm[m.id] = m.name; });
   const list = pick.map((p) => ({ id: p.id, method: p.method || null, split: p.method_split || null, note: p.method_note || null, name: p.member_id ? nm[p.member_id] || '-' : '비회원', member_id: p.member_id || null, amount: p.amount, kind: p.kind, product: (pm[p.pass_id] || {}).product_name || p.item || '-', group: salesGroup((pm[p.pass_id] || {}).product_name || p.item, (pm[p.pass_id] || {}).category), at: p.paid_at }));
   const days = Math.round((Date.parse(to) - Date.parse(from)) / DAY) + 1;
-  // 결제 방법 (월구독은 토스 자동결제라 뺀다)
-  const methods = {}; PAY_METHODS.concat(['미입력']).forEach((k) => { methods[k] = { amount: 0, count: 0 }; });
-  pays.filter((p) => p.group !== '월구독').forEach((p) => {
+  // 결제 방법 (월구독은 토스 자동결제 = 빌링결제)
+  const methods = {}; PAY_METHODS.concat(['빌링결제', '미입력']).forEach((k) => { methods[k] = { amount: 0, count: 0 }; });
+  pays.forEach((p) => {
+    if (p.group === '월구독') { methods.빌링결제.amount += p.amount; methods.빌링결제.count++; return; }
     const sp = p.method_split && typeof p.method_split === 'object' ? Object.entries(p.method_split).filter(([k]) => PAY_METHODS.includes(k)) : [];
     if (sp.length > 1) { sp.forEach(([k, v]) => { methods[k].amount += Number(v) || 0; methods[k].count++; }); return; }
     const k = PAY_METHODS.includes(p.method) ? p.method : '미입력'; methods[k].amount += p.amount; methods[k].count++;
   });
+  // 신규·재등록 (환불은 빼고, 복귀는 재등록으로, 락커 같은 추가 결제는 따로)
+  const kinds = { 신규: { amount: 0, count: 0 }, 재등록: { amount: 0, count: 0 }, 추가: { amount: 0, count: 0 } }, subRenew = { amount: 0, count: 0 };
+  pays.filter((p) => p.amount > 0 && p.kind !== '환불').forEach((p) => {
+    const k = p.kind === '신규' ? '신규' : p.kind === '추가' ? '추가' : '재등록';
+    kinds[k].amount += p.amount; kinds[k].count++;
+    if (k === '재등록' && p.group === '월구독') { subRenew.amount += p.amount; subRenew.count++; }
+  });
   const rf = pays.filter((p) => p.amount < 0), refund = { amount: -rf.reduce((a, p) => a + p.amount, 0), count: rf.length };
-  return [200, { period, label, from, to, today, days, total, refund, count: pays.length - rf.length, groups, daily, methods, goal: period === 'today' ? Math.round(finance.target / 30) : finance.target,
+  return [200, { period, label, from, to, today, days, total, refund, count: pays.length - rf.length, groups, daily, methods, kinds, subRenew, goal: period === 'today' ? Math.round(finance.target / 30) : finance.target,
     dailyGoal: Math.round(finance.target / 30), lastPayDay: pays.reduce((a, p) => (p.day > a ? p.day : a), '') || null,
     unpaid: { count: fails.length, amount: fails.reduce((a, x) => a + (PLAN_PRICE[x.plan] || 39000), 0) },
     routes: { 토스자동결제: { amount: groups.월구독, count: pays.filter((p) => p.group === '월구독').length }, 인포결제: { amount: total - groups.월구독, count: pays.filter((p) => p.group !== '월구독').length } },
