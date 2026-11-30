@@ -1950,6 +1950,37 @@ async function paymentMethod({ id, method }) {
   return [200, { ok: true }];
 }
 
+// ---------- 매출장 엑셀: 한 달 결제를 매출장 시트(구독·기간제·GX·PT)대로 나눠서 돌려준다. 엑셀 파일은 화면에서 만든다 ----------
+async function ledgerExport({ ym }) {
+  const today = todayKST();
+  const m = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(ym || '')) ? ym : today.slice(0, 7);
+  if (m > today.slice(0, 7)) return [400, { error: '아직 오지 않은 달이에요' }];
+  const from = `${m}-01`, to = new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7), 0)).toISOString().slice(0, 10);
+  const pays = await selectAll(() => supabase.from('crm_payments').select('id,amount,paid_at,pass_id,member_id,kind,method,method_split,staff_name,item,discount_reason').not('sales_excluded', 'is', true).gte('paid_at', kstStart(from)).lt('paid_at', kstEndEx(to)).order('paid_at').order('id'));
+  const pids = [...new Set(pays.map((p) => p.pass_id).filter(Boolean))], mids = [...new Set(pays.map((p) => p.member_id).filter(Boolean))];
+  const chunk = (a) => { const o = []; for (let i = 0; i < a.length; i += 150) o.push(a.slice(i, i + 150)); return o; };
+  const [pr, mr] = await Promise.all([
+    Promise.all(chunk(pids).map((c) => supabase.from('crm_passes').select('id,product_name,category,total_count,trainer').in('id', c))),
+    Promise.all(chunk(mids).map((c) => supabase.from('crm_members').select('id,name').in('id', c))),
+  ]);
+  const pm = {}, nm = {};
+  for (const { data, error } of pr) { if (error) throw error; data.forEach((x) => { pm[x.id] = x; }); }
+  for (const { data, error } of mr) { if (error) throw error; data.forEach((x) => { nm[x.id] = x.name; }); }
+  const SHEET = { 월구독: '구독', 헬스: '기간제', 기타: '기간제', 러닝크루: '기간제', GX: 'GX', PT: 'PT' };
+  const rows = pays.filter((p) => p.amount).map((p) => {
+    const ps = pm[p.pass_id] || {}, product = ps.product_name || p.item || '-', g = salesGroup(product, ps.category);
+    const pay = { 카드: 0, 현금: 0, 계좌이체: 0 };
+    const sp = p.method_split && typeof p.method_split === 'object' ? Object.entries(p.method_split).filter(([k]) => PAY_METHODS.includes(k)) : [];
+    if (p.amount > 0 && sp.length > 1) sp.forEach(([k, v]) => { pay[k] += Number(v) || 0; });
+    else if (PAY_METHODS.includes(p.method)) pay[p.method] = p.amount;
+    else if (g === '월구독') pay.카드 = p.amount; // 토스 자동결제
+    return { sheet: SHEET[g] || '기간제', day: kstDate(p.paid_at), name: p.member_id ? nm[p.member_id] || '-' : g === '러닝크루' ? '러닝크루' : '비회원', product, sessions: g === 'PT' && ps.total_count ? ps.total_count : null,
+      card: pay.카드, cash: pay.현금, bank: pay.계좌이체, total: p.amount, unknown: p.amount - pay.카드 - pay.현금 - pay.계좌이체,
+      staff: (g === 'PT' && ps.trainer) || p.staff_name || '', kind: p.kind === '추가' ? (g === '러닝크루' ? '러닝크루' : /양도/.test(product) ? '양도' : '') : p.kind, note: p.discount_reason || '' };
+  });
+  return [200, { ym: m, from, to, today, rows, total: rows.reduce((a, r) => a + r.total, 0) }];
+}
+
 // ---------- 러닝크루 매출: 회원 없이 한 줄로 넣는다 (매출장처럼 한 달에 한 번) ----------
 async function crewPay({ amount, method, date, staff, note }) {
   const amt = Number(String(amount ?? '').replace(/[^\d]/g, ''));
@@ -3033,7 +3064,7 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 const WRITES = ['checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
