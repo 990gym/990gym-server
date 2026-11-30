@@ -1385,7 +1385,9 @@ async function syncPT(today, members, ptMemberIds) {
 }
 async function syncStatus() {
   const { data } = await supabase.from('crm_settings').select('value').eq('key', 'notion_sync').maybeSingle();
-  return { connected: !!process.env.NOTION_TOKEN, ...((data && data.value) || {}) };
+  // 연결 키는 가져오기를 맡은 서버에만 있다. 다른 서버에서 물어도 최근(이틀 안)에 실제로 가져온 기록이 있으면 연결된 것으로 본다
+  const v = (data && data.value) || {};
+  return { connected: !!process.env.NOTION_TOKEN || !!(v.at && Date.now() - Date.parse(v.at) < 2 * DAY), ...v };
 }
 async function notionSync({ force } = {}) {
   if (!process.env.NOTION_TOKEN) return [200, { connected: false, message: '노션 연결 키가 아직 서버에 없어요' }];
@@ -2721,6 +2723,26 @@ async function lockerBoard() {
   return [200, { today, rows: 8, lockers: out }];
 }
 
+// 락커 회수: 기간이 끝난 락커를 비우고 비밀번호를 바꾼 뒤 누른다. 그 락커의 '만료' 배정을 '해제'로 바꿔 빈 칸으로 돌린다 (쓰는 중인 락커는 안 된다)
+async function lockerReclaim({ locker_no, staff }) {
+  const no = Number(locker_no);
+  if (!Number.isInteger(no) || no <= 0) return [400, { error: '락커 번호가 없어요' }];
+  // 락커 판과 같은 기준으로 본다: 판에서 '만료'로 보이는 락커만 회수할 수 있다
+  const [, board] = await lockerBoard();
+  const cell = board.lockers.find((l) => l.number === no);
+  if (!cell || cell.state === '미배정' || cell.state === '고장') return [400, { error: `${no}번 락커는 이미 비어 있어요` }];
+  if (cell.state !== '만료') return [400, { error: `${no}번 락커는 아직 쓰는 중이라 회수할 수 없어요` }];
+  const { data, error } = await supabase.from('crm_locker_assignments').select('id,member_id,status,ends_on').eq('locker_no', no).in('status', ['사용 중', '만료']).lt('ends_on', board.today);
+  if (error) throw error;
+  if (!data.length) return [400, { error: `${no}번 락커는 이미 비어 있어요` }];
+  const now = new Date().toISOString(), who = staff ? String(staff).slice(0, 20) : null;
+  const up = await supabase.from('crm_locker_assignments').update({ status: '해제', lock_code_changed_at: now }).in('id', data.map((a) => a.id));
+  if (up.error) throw up.error;
+  const last = data.slice().sort((a, b) => String(b.ends_on).localeCompare(String(a.ends_on)))[0];
+  if (last.member_id) await supabase.from('crm_events').insert({ member_id: last.member_id, kind: '락커', body: `${no}번 락커 회수 (${last.ends_on ? `${+last.ends_on.slice(5, 7)}.${+last.ends_on.slice(8)} 만료` : '만료'})`, staff_name: who });
+  return [200, { ok: true, locker_no: no }];
+}
+
 // ---------- 입실 체크 태블릿 ----------
 // 태블릿은 관리자 비밀번호로 한 번 '기기 등록'을 하면 90일짜리 입실 전용 열쇠를 받는다.
 // 이 열쇠로는 번호 찾기·입실·사진 저장만 되고, 회원 목록이나 매출은 볼 수 없다.
@@ -3064,7 +3086,7 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 const WRITES = ['checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
