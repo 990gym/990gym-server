@@ -148,6 +148,7 @@ function lockerTotal(rows) {
 // 매출 묶음: PT는 따로(+α), 나머지는 전부 회원권(헬스·월구독·GX·락커 등)
 function salesGroup(name, cat) {
   const n = String(name || '');
+  if (/러닝|런990|크루/.test(n)) return '러닝크루'; // 회원권 쪽 매출이지만 따로 보여준다
   if (/^(락커|운동복|수건|양도|일일권)/.test(n.trim())) return '기타'; // '락커 · 10개월' 처럼 개월이 들어가도 헬스가 아니다
   if (cat === 'PT' || /PT|피티/i.test(n)) return 'PT';
   if (cat === 'GX 무제한' || /GX|스피닝|줌바|요가|필라|VIP|V\.I\.P|올엑세스|올액세스/.test(n)) return 'GX';
@@ -155,7 +156,7 @@ function salesGroup(name, cat) {
   if (cat === '헬스 기간권' || /헬스|개월/.test(n)) return '헬스';
   return '기타';
 }
-const MEMBERSHIP = ['헬스', '월구독', 'GX', '기타'];
+const MEMBERSHIP = ['헬스', '월구독', 'GX', '기타', '러닝크루'];
 // 신규·재등록 기준: 등록했던 기록이 하나라도 있으면 재등록(PT가 처음이어도), 아무 기록이 없으면 신규. 체험 결제는 늘 신규이고, 체험·락커는 '등록했던 기록'으로 안 센다
 const isTrialPT = (name, price) => salesGroup(name) === 'PT' && (Number(price) === 99000 || /체험/.test(String(name || '')));
 const isAddonName = (name, cat) => cat === '부가' || /락커|운동복|수건/.test(String(name || ''));
@@ -344,7 +345,7 @@ async function dashboardRaw() {
 
   // 이번 달 매출
   const days = Number(new Date(Date.UTC(+month.slice(0, 4), +month.slice(5, 7), 0)).getUTCDate());
-  const sales = { 헬스: 0, 월구독: 0, GX: 0, 기타: 0, PT: 0 };
+  const sales = { 헬스: 0, 월구독: 0, GX: 0, 기타: 0, 러닝크루: 0, PT: 0 };
   const daily = Array(days).fill(0);
   pays.forEach((p) => { if (p.day.slice(0, 7) !== month) return; sales[p.group] += p.amount; daily[+p.day.slice(8) - 1] += p.amount; });
   const membership = MEMBERSHIP.reduce((a, k) => a + sales[k], 0);
@@ -696,7 +697,7 @@ async function revenue({ period = 'month' }) {
   ]);
   if (subs.error || recent.error) throw subs.error || recent.error;
   const total = pays.reduce((a, p) => a + p.amount, 0);
-  const groups = { PT: 0, 헬스: 0, GX: 0, 월구독: 0, 기타: 0 };
+  const groups = { PT: 0, 헬스: 0, GX: 0, 월구독: 0, 기타: 0, 러닝크루: 0 };
   pays.forEach((p) => { groups[p.group] += p.amount; });
   const daily = {}; pays.forEach((p) => { daily[p.day] = (daily[p.day] || 0) + p.amount; });
   // 결제 실패 후 2주가 지나면 이탈로 본다 (할 일의 '만료 예정' 14일과 같게)
@@ -828,7 +829,7 @@ async function reportV2({ ym, week }) {
   // ② 매출 현황
   const pIn = pays.filter((p) => inR(p.day, from, end)), pPrev = pays.filter((p) => inR(p.day, prevFrom, prevEnd));
   const sum = (a) => a.reduce((x, p) => x + p.amount, 0);
-  const groups = { 헬스: 0, GX: 0, 월구독: 0, PT: 0, 기타: 0 }; pIn.forEach((p) => { groups[p.group] = (groups[p.group] || 0) + p.amount; });
+  const groups = { 헬스: 0, GX: 0, 월구독: 0, PT: 0, 기타: 0, 러닝크루: 0 }; pIn.forEach((p) => { groups[p.group] = (groups[p.group] || 0) + p.amount; });
   const top = {}; pIn.forEach((p) => { const nm = (passById[p.pass_id] || {}).product_name || '기타'; const o = (top[nm] = top[nm] || { name: nm, count: 0, amount: 0 }); o.count++; o.amount += p.amount; });
   // ③ 고객 퍼널: 유입 → 체험 → 정규 등록(처음 오신 분) → 재등록
   const qIn = inqs.filter((q) => inR(kstDate(q.inquired_at), from, end));
@@ -1949,6 +1950,20 @@ async function paymentMethod({ id, method }) {
   return [200, { ok: true }];
 }
 
+// ---------- 러닝크루 매출: 회원 없이 한 줄로 넣는다 (매출장처럼 한 달에 한 번) ----------
+async function crewPay({ amount, method, date, staff, note }) {
+  const amt = Number(String(amount ?? '').replace(/[^\d]/g, ''));
+  if (!amt) return [400, { error: '금액을 적어주세요' }];
+  if (!PAY_METHODS.includes(method)) return [400, { error: '결제 방법을 골라주세요' }];
+  const today = todayKST(), day = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) ? date : today;
+  if (day > today) return [400, { error: '오늘 이후 날짜는 넣을 수 없어요' }];
+  const memo = String(note || '').trim().slice(0, 30);
+  const item = `러닝크루 · ${memo || `${+day.slice(5, 7)}월`}`;
+  const { data, error } = await supabase.from('crm_payments').insert({ member_id: null, pass_id: null, amount: amt, method, kind: '추가', staff_name: staff ? String(staff).slice(0, 20) : null, paid_at: day === today ? new Date().toISOString() : `${day}T12:00:00+09:00`, item }).select('id').single();
+  if (error) throw error;
+  return [200, { ok: true, id: data.id, item, amount: amt, day }];
+}
+
 // ---------- 메모 ----------
 async function memoAdd({ member_id, text, staff }) {
   const body = String(text || '').trim().slice(0, 500);
@@ -2140,7 +2155,7 @@ async function report({ period = 'month' }) {
     const subNew = (subs.data || []).filter((x) => x.created_at && inR(kstDate(x.created_at), a, b)).length;
     const subCancel = (subs.data || []).filter((x) => x.cancelled_at && inR(kstDate(x.cancelled_at), a, b)).length;
     const daily = {}; ps.forEach((p) => { daily[p.day] = (daily[p.day] || 0) + p.amount; });
-    return { from: a, to: b, days, membership, pt, total: membership + pt, groups: Object.fromEntries(['헬스', '월구독', 'GX', '기타', 'PT'].map((g) => [g, sum((p) => p.group === g)])),
+    return { from: a, to: b, days, membership, pt, total: membership + pt, groups: Object.fromEntries(['헬스', '월구독', 'GX', '기타', '러닝크루', 'PT'].map((g) => [g, sum((p) => p.group === g)])),
       payCount: ps.length, newMembers: newM, renewMembers: renewM, ended: endedMembers.length, renewed, renewRate: endedMembers.length ? Math.round(renewed / endedMembers.length * 100) : null,
       visits: at.length, visitors: new Set(at.map((x) => x.member_id)).size, perDay: Math.round(at.length / days * 10) / 10, peakHour: at.length ? hours.indexOf(Math.max(...hours)) : null,
       tasksDone: tk.length, byStaff, inquiries: (inq.data || []).filter((x) => inR(kstDate(x.inquired_at), a, b)).length, subNew, subCancel, daily };
@@ -2239,7 +2254,7 @@ async function salesYear({ year }) {
   ]);
   if (pnl.error) throw pnl.error;
   const months = {};
-  for (let i = 1; i <= 12; i++) months[`${y}-${String(i).padStart(2, '0')}`] = { 헬스: 0, 월구독: 0, GX: 0, 기타: 0, PT: 0, count: 0 };
+  for (let i = 1; i <= 12; i++) months[`${y}-${String(i).padStart(2, '0')}`] = { 헬스: 0, 월구독: 0, GX: 0, 기타: 0, 러닝크루: 0, PT: 0, count: 0 };
   pays.forEach((p) => { const k = p.day.slice(0, 7); if (months[k]) { months[k][p.group] += p.amount; months[k].count++; } });
   const P = Object.fromEntries(pnl.data.map((r) => [r.ym, r]));
   return [200, { year: y, target: finance.target, breakeven: finance.breakeven, months: Object.entries(months).map(([ym, g]) => {
@@ -3018,7 +3033,7 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 const WRITES = ['checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
