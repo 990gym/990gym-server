@@ -1501,12 +1501,15 @@ async function subSync({ force = false } = {}) {
   if (!force && cfg.at && Date.now() - Date.parse(cfg.at) < SUB_SYNC_EVERY) return { skipped: true };
   const { data: subs, error } = await supabase.from('subscribers').select('id,name,phone,plan,addons,status,promo,next_billing_date,created_at');
   if (error) throw error;
-  const seen = { ...(cfg.seen || {}) }, seenSt = { ...(cfg.seenSt || {}) }, todo = [], today = todayKST();
+  const seen = { ...(cfg.seen || {}) }, seenSt = { ...(cfg.seenSt || {}) }, todo = [], shifts = [], today = todayKST();
   for (const s of subs) {
     const prev = seen[s.id], nb = s.next_billing_date;
     if (cfg.enabled) {
       if (prev === undefined) {
         if (cfg.from && kstDate(s.created_at) >= cfg.from) { const pr = getPromo(s.plan, s.promo); todo.push({ s, first: true, day: kstDate(s.created_at), at: s.created_at, amount: pr ? pr.firstAmount : monthlyAmount(s.plan, s.addons) }); }
+      } else if (prev && nb && nb !== prev && prev > today && s.status === 'active' && (cfg.seenSt || {})[s.id] === 'active') {
+        // 아직 오지 않은 결제일이 바뀐 것 = 결제가 아니라 시작일을 옮긴 것(예: 12.1 시작으로 가입). 결제는 기록하지 않고 이용권 기간만 새 결제일에 맞춘다
+        shifts.push({ s, prev, nb });
       } else if (prev && nb && nb > prev && s.status !== 'paused') {
         // '복구'를 누르면 그날 한 번 결제되고 다음 결제일이 그날+1달이 된다 → 밀린 달까지 세지 말고 한 건만 기록.
         // 해지했던 분이 복구하거나 한 달 넘게 결제가 비었다가 복구 = '복귀'. 며칠 안 된 결제 실패(서버 문제 등) 후 복구는 평소 결제와 같게(재등록) 본다.
@@ -1514,9 +1517,9 @@ async function subSync({ force = false } = {}) {
         const restored = s.status === 'active' && ((prevSt && !['active', 'paused'].includes(prevSt)) || nb > addOneMonth(prev));
         if (restored) {
           const d = addDaysYMD(ymdAddMonths(nb, -1), 1);
-          todo.push({ s, first: false, restored: true, comeback: prevSt === 'cancelled' || nb > addOneMonth(addOneMonth(prev)), day: d, at: new Date(Date.parse(`${d}T09:00:00+09:00`)).toISOString(), amount: monthlyAmount(s.plan, s.addons) });
+          if (d <= today) todo.push({ s, first: false, restored: true, comeback: prevSt === 'cancelled' || nb > addOneMonth(addOneMonth(prev)), day: d, at: new Date(Date.parse(`${d}T09:00:00+09:00`)).toISOString(), amount: monthlyAmount(s.plan, s.addons) });
         } else {
-          for (let d = prev, i = 0; d < nb && i < 12; d = addOneMonth(d), i++) todo.push({ s, first: false, day: d, at: new Date(Date.parse(`${d}T09:00:00+09:00`)).toISOString(), amount: monthlyAmount(s.plan, s.addons) });
+          for (let d = prev, i = 0; d < nb && d <= today && i < 12; d = addOneMonth(d), i++) todo.push({ s, first: false, day: d, at: new Date(Date.parse(`${d}T09:00:00+09:00`)).toISOString(), amount: monthlyAmount(s.plan, s.addons) });
         }
       }
     }
@@ -1525,8 +1528,21 @@ async function subSync({ force = false } = {}) {
   }
   let recorded = 0;
   const logs = [];
-  if (todo.length) {
+  if (todo.length || shifts.length) {
     const members = await selectAll(() => supabase.from('crm_members').select('id,name,phone,subscriber_id,lifetime_paid,legacy_id'));
+    for (const h of shifts) {
+      try {
+        const m = memberForSub(h.s, members); if (!m) continue;
+        const { data: ps, error: pe } = await supabase.from('crm_passes').select('id,starts_on,ends_on').eq('member_id', m.id).eq('category', '월구독').in('status', ['사용 중', '예정']).eq('ends_on', addDaysYMD(h.prev, -1)).limit(1);
+        if (pe) throw pe;
+        if (!ps.length) continue;
+        const st0 = addDaysYMD(ymdAddMonths(h.nb, -1), 1), st = st0 < ps[0].starts_on ? ps[0].starts_on : st0;
+        const u = await supabase.from('crm_passes').update({ starts_on: st, ends_on: addDaysYMD(h.nb, -1), status: st > today ? '예정' : '사용 중' }).eq('id', ps[0].id);
+        if (u.error) throw u.error;
+        await syncMemberEnd(m.id);
+        recorded++;
+      } catch (e) { logs.push(`${h.s.id.slice(0, 8)} 기간 맞춤: ${e.message}`); }
+    }
     for (const t of todo) {
       if (!t.amount) continue;
       try { if (await recordSubPayment(t, members)) recorded++; } catch (e) { logs.push(`${t.s.id.slice(0, 8)} ${t.day}: ${e.message}`); }
