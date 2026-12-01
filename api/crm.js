@@ -1564,8 +1564,11 @@ async function recordSubPayment(t, members) {
   if (!m) { // 홈페이지에서 처음 가입한 분 → CRM 회원으로 만든다
     const phone = normPhone(s.phone);
     const ins = await supabase.from('crm_members').insert({ name: String(s.name || '이름 없음').slice(0, 30), phone, stage: '체험·신규', checkin_code: digitsOf(phone).slice(-4), source: '990홈페이지', subscriber_id: s.id }).select('id,name,phone,subscriber_id,lifetime_paid,legacy_id').single();
-    if (ins.error) throw ins.error;
-    m = ins.data; members.push(m);
+    if (ins.error && ins.error.code === '23505') { // 같은 순간 다른 쪽(입실·5분 점검)이 먼저 만들었다 → 그 회원을 쓴다
+      const ex2 = await supabase.from('crm_members').select('id,name,phone,subscriber_id,lifetime_paid,legacy_id').eq('subscriber_id', s.id).maybeSingle();
+      if (ex2.error || !ex2.data) throw ins.error;
+      m = ex2.data; members.push(m);
+    } else { if (ins.error) throw ins.error; m = ins.data; members.push(m); }
   }
   const kind = t.comeback ? '복귀' : await regKind(m.id, `${s.plan} 구독권`, '월구독', t.amount, t.day);
   // 첫 결제 후 시작일을 뒤로 미루면 관리자 페이지가 다음 결제일을 그만큼 미룬다 → 이용권은 결제일이 아니라 다음 결제일 기준으로 잡는다
@@ -1580,7 +1583,7 @@ async function recordSubPayment(t, members) {
   const label = `${s.plan} 구독권${addonTxt ? ` + ${addonTxt}` : ''}${promoTxt ? ` (${promoTxt})` : ''}`;
   const pay = await supabase.from('crm_payments').insert({ member_id: m.id, pass_id: pass.data.id, list_price: full, amount: t.amount, method: '카드', method_note: note, kind, paid_at: t.at,
     item: addonTxt || promoTxt ? label : null, discount_reason: promoTxt || null });
-  if (pay.error) { await supabase.from('crm_passes').delete().eq('id', pass.data.id); throw pay.error; }
+  if (pay.error) { await supabase.from('crm_passes').delete().eq('id', pass.data.id); if (pay.error.code === '23505') return false; throw pay.error; } // 23505 = 같은 결제를 다른 쪽이 먼저 기록함
   const life = (Number(m.lifetime_paid) || 0) + t.amount;
   await supabase.from('crm_members').update({ lifetime_paid: life, updated_at: new Date().toISOString() }).eq('id', m.id);
   m.lifetime_paid = life;
@@ -2097,6 +2100,7 @@ async function subLink({ member_id, subscriber_id }) {
     if (!ex.data) return [400, { error: '구독을 찾을 수 없어요' }];
   }
   const { error } = await supabase.from('crm_members').update({ subscriber_id: subscriber_id || null, updated_at: new Date().toISOString() }).eq('id', member_id);
+  if (error && error.code === '23505') return [400, { error: '이 구독은 이미 다른 회원에게 연결돼 있어요' }];
   if (error) throw error;
   return member({ id: member_id });
 }
@@ -2496,9 +2500,9 @@ async function memberAttendance({ id, month }) {
   const ym = /^\d{4}-\d{2}$/.test(String(month || '')) ? month : (last || todayKST()).slice(0, 7);
   const [y, m] = ym.split('-').map(Number);
   const from = new Date(Date.UTC(y, m - 1, 1) - 9 * 3600e3).toISOString(), to = new Date(Date.UTC(y, m, 1) - 9 * 3600e3).toISOString();
-  const { data, error } = await supabase.from('crm_attendance').select('checked_at,via').eq('member_id', id).gte('checked_at', from).lt('checked_at', to).order('checked_at', { ascending: false });
+  const { data, error } = await supabase.from('crm_attendance').select('id,checked_at,via').eq('member_id', id).gte('checked_at', from).lt('checked_at', to).order('checked_at', { ascending: false });
   if (error) throw error;
-  return [200, { month: ym, rows: data.map((r) => ({ at: r.checked_at, via: r.via || null })), total: cnt.count || 0, first, last }];
+  return [200, { month: ym, rows: data.map((r) => ({ id: r.id, at: r.checked_at, via: r.via || null })), total: cnt.count || 0, first, last }];
 }
 // ---------- 홀딩 · 기간 연장 (원자는 그대로: '이용권'의 끝나는 날을 미루는 일) ----------
 // 홀딩 = 쉬는 날수만큼 이용권 끝나는 날을 뒤로 민다. 일찍 풀면 안 쓴 날수만큼 다시 당긴다. PT는 만료가 없어서 대상이 아니다.
@@ -2738,6 +2742,73 @@ async function memberInfo({ id, birth, gender, staff }) {
   if (error) throw error;
   return member({ id });
 }
+// 회원 메모(특이사항) 고치기. 빈칸으로 저장하면 메모를 지운다
+async function memberMemo({ id, memo, staff }) {
+  if (!id) return [400, { error: '필수 정보 누락' }];
+  const v = String(memo ?? '').replace(/\r\n/g, '\n').trim().slice(0, 2000) || null;
+  const { data, error } = await supabase.from('crm_members').update({ memo: v, updated_at: new Date().toISOString() }).eq('id', id).select('id');
+  if (error) throw error;
+  if (!data || !data.length) return [404, { error: '회원을 찾을 수 없어요' }];
+  clearCache();
+  return member({ id });
+}
+// 입실 기록 고치기: 잘못 찍은 입실 지우기 / 빠진 입실 넣기 (날짜·시간 지정)
+// 방문 횟수(total_visits)는 하루 한 번 세므로, 그날 다른 입실이 없을 때만 1 늘리거나 줄인다. 마지막 출석일도 같이 맞춘다.
+async function attendFix(member_id, day, delta) {
+  const { data: m, error } = await supabase.from('crm_members').select('total_visits,last_attended_on').eq('id', member_id).maybeSingle();
+  if (error) throw error;
+  if (!m) return;
+  const patch = { updated_at: new Date().toISOString() };
+  if (delta) patch.total_visits = Math.max(0, (m.total_visits || 0) + delta);
+  const { data: lastRow, error: e2 } = await supabase.from('crm_attendance').select('checked_at').eq('member_id', member_id).order('checked_at', { ascending: false }).limit(1);
+  if (e2) throw e2;
+  const lastDay = lastRow[0] ? kstDate(lastRow[0].checked_at) : null;
+  if (delta > 0) { if (!m.last_attended_on || day > m.last_attended_on) patch.last_attended_on = day; }
+  else if (m.last_attended_on && m.last_attended_on === day && delta < 0) patch.last_attended_on = lastDay;
+  else if (lastDay && (!m.last_attended_on || lastDay > m.last_attended_on)) patch.last_attended_on = lastDay;
+  const { error: e3 } = await supabase.from('crm_members').update(patch).eq('id', member_id);
+  if (e3) throw e3;
+}
+async function attendAdd({ member_id, date, time, staff }) {
+  const day = String(date || ''), tm = String(time || '');
+  if (!member_id || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !/^\d{2}:\d{2}$/.test(tm)) return [400, { error: '날짜와 시간을 골라 주세요' }];
+  const at = new Date(`${day}T${tm}:00+09:00`);
+  if (isNaN(at)) return [400, { error: '날짜나 시간이 올바르지 않아요' }];
+  if (at.getTime() > Date.now() + 60000) return [400, { error: '앞으로의 시간은 넣을 수 없어요' }];
+  const ex = await supabase.from('crm_members').select('id').eq('id', member_id).maybeSingle();
+  if (ex.error) throw ex.error;
+  if (!ex.data) return [404, { error: '회원을 찾을 수 없어요' }];
+  const [same, dayRows] = await Promise.all([
+    supabase.from('crm_attendance').select('id').eq('member_id', member_id).gte('checked_at', new Date(at.getTime() - 60000).toISOString()).lte('checked_at', new Date(at.getTime() + 60000).toISOString()).limit(1),
+    supabase.from('crm_attendance').select('id').eq('member_id', member_id).gte('checked_at', kstStart(day)).lt('checked_at', kstEndEx(day)).limit(1),
+  ]);
+  if (same.error || dayRows.error) throw same.error || dayRows.error;
+  if (same.data.length) return [409, { error: '그 시간에 이미 입실 기록이 있어요' }];
+  const ins = await supabase.from('crm_attendance').insert({ member_id, checked_at: at.toISOString(), via: '직원 입력' });
+  if (ins.error) throw ins.error;
+  await attendFix(member_id, day, dayRows.data.length ? 0 : 1);
+  await supabase.from('crm_events').insert({ member_id, kind: '입실', body: `입실 기록 추가 · ${+day.slice(5, 7)}.${+day.slice(8)} ${tm}`, staff_name: staff ? String(staff).slice(0, 20) : null });
+  clearCache();
+  return [200, { ok: true }];
+}
+async function attendRemove({ member_id, att_id, staff }) {
+  const aid = Number(att_id);
+  if (!member_id || !Number.isInteger(aid) || aid <= 0) return [400, { error: '필수 정보 누락' }];
+  const { data: row, error } = await supabase.from('crm_attendance').select('id,member_id,checked_at').eq('id', aid).maybeSingle();
+  if (error) throw error;
+  if (!row || row.member_id !== member_id) return [404, { error: '이미 지워졌거나 없는 입실 기록이에요' }];
+  const day = kstDate(row.checked_at);
+  const del = await supabase.from('crm_attendance').delete().eq('id', aid).eq('member_id', member_id).select('id');
+  if (del.error) throw del.error;
+  if (!del.data || !del.data.length) return [404, { error: '이미 지워졌거나 없는 입실 기록이에요' }];
+  const left = await supabase.from('crm_attendance').select('id').eq('member_id', member_id).gte('checked_at', kstStart(day)).lt('checked_at', kstEndEx(day)).limit(1);
+  if (left.error) throw left.error;
+  await attendFix(member_id, day, left.data.length ? 0 : -1);
+  const k = new Date(Date.parse(row.checked_at) + 9 * 3600e3).toISOString();
+  await supabase.from('crm_events').insert({ member_id, kind: '입실', body: `입실 기록 취소 · ${+day.slice(5, 7)}.${+day.slice(8)} ${k.slice(11, 16)}`, staff_name: staff ? String(staff).slice(0, 20) : null });
+  clearCache();
+  return [200, { ok: true }];
+}
 async function member({ id }) {
   if (!id) return [400, { error: '필수 정보 누락' }];
   const today = todayKST();
@@ -2848,6 +2919,38 @@ async function lockerReclaim({ locker_no, staff, code }) {
   return [200, { ok: true, locker_no: no }];
 }
 
+// 락커 이동: 쓰는 중인 락커의 배정(같은 회원의 사용 중·예정·홀딩)을 빈 락커로 옮긴다. 기간·결제는 그대로
+async function lockerMove({ from, to, staff }) {
+  const a = Math.round(Number(from)), b = Math.round(Number(to));
+  if (!a || !b) return [400, { error: '락커 번호가 없어요' }];
+  if (a === b) return [400, { error: '같은 락커예요' }];
+  const [, board] = await lockerBoard();
+  const src = board.lockers.find((l) => l.number === a), dst = board.lockers.find((l) => l.number === b);
+  if (!src || !src.member_id || ['미배정', '고장'].includes(src.state)) return [400, { error: `${a}번 락커는 비어 있어요` }];
+  if (src.state === '만료') return [400, { error: `${a}번 락커는 기간이 끝났어요. 회수하거나 연장한 뒤 옮겨 주세요` }];
+  const lk = await ensureLocker(b);
+  if (!lk) return [400, { error: `${b}번 락커가 없어요` }];
+  if (lk.broken || (dst && dst.state === '고장')) return [400, { error: `${b}번 락커는 고장으로 표시돼 있어요` }];
+  if (dst && dst.state !== '미배정') return [409, { error: `${b}번 락커는 비어 있지 않아요` }];
+  const busy = await supabase.from('crm_locker_assignments').select('id').eq('locker_no', b).in('status', ['사용 중', '예정', '홀딩', '만료']).limit(1);
+  if (busy.error) throw busy.error;
+  if (busy.data.length) return [409, { error: `${b}번 락커는 비어 있지 않아요` }];
+  const mv = await supabase.from('crm_locker_assignments').update({ locker_no: b }).eq('locker_no', a).eq('member_id', src.member_id).in('status', ['사용 중', '예정', '홀딩']).select('id');
+  if (mv.error) throw mv.error;
+  if (!mv.data.length) return [409, { error: '옮길 배정을 찾지 못했어요. 새로고침해 주세요' }];
+  // 같은 순간 다른 사람이 같은 칸에 넣었으면 되돌린다
+  const chk = await supabase.from('crm_locker_assignments').select('member_id').eq('locker_no', b).in('status', ['사용 중', '예정', '홀딩', '만료']);
+  if (chk.error) throw chk.error;
+  if (chk.data.some((x) => x.member_id !== src.member_id)) {
+    await supabase.from('crm_locker_assignments').update({ locker_no: a }).in('id', mv.data.map((x) => x.id));
+    return [409, { error: `${b}번 락커에 방금 다른 회원이 배정됐어요. 다른 칸을 골라 주세요` }];
+  }
+  await supabase.from('crm_events').insert({ member_id: src.member_id, kind: '락커', body: `${a}번 → ${b}번 락커 이동`, staff_name: staff ? String(staff).slice(0, 20) : null });
+  clearCache();
+  const meta = await supabase.from('crm_lockers').select('lock_code').eq('number', b).maybeSingle();
+  return [200, { ok: true, from: a, to: b, member_id: src.member_id, name: src.name, code: (meta.data && meta.data.lock_code) || null }];
+}
+
 // ---------- 입실 체크 태블릿 ----------
 // 태블릿은 관리자 비밀번호로 한 번 '기기 등록'을 하면 90일짜리 입실 전용 열쇠를 받는다.
 // 이 열쇠로는 번호 찾기·입실·사진 저장만 되고, 회원 목록이나 매출은 볼 수 없다.
@@ -2909,10 +3012,17 @@ async function checkinFind({ digits }) {
   const d = String(digits || '').replace(/\D/g, '');
   if (d.length !== 4) return [400, { error: '번호 뒷자리 4개를 눌러주세요' }];
   const today = todayKST();
-  const [{ data, error }, subs] = await Promise.all([supabase.from('crm_members').select('id,name,phone,stage,holding,ends_on,first_started_on,last_attended_on,photo_path,subscriber_id').like('phone', `%-${d}`), subsMap()]);
-  if (error) throw error;
-  const list = data.map((m) => decorate(m, today, subs))
-    .sort((a, b) => (a.stage === '만료·이탈') - (b.stage === '만료·이탈'));
+  const find = async () => {
+    const [{ data, error }, subs] = await Promise.all([supabase.from('crm_members').select('id,name,phone,stage,holding,ends_on,first_started_on,last_attended_on,photo_path,subscriber_id').like('phone', `%-${d}`), subsMap()]);
+    if (error) throw error;
+    return { subs, list: data.map((m) => decorate(m, today, subs)).sort((a, b) => (a.stage === '만료·이탈') - (b.stage === '만료·이탈')) };
+  };
+  let { subs, list } = await find();
+  // 방금 홈페이지에서 월구독 가입한 분: 5분마다 도는 점검을 기다리지 않고, 그 자리에서 회원으로 만들어 바로 입실되게 한다
+  if (!list.some((m) => m.stage !== '만료·이탈') && Object.values(subs.byId || {}).some((r) => r.status === 'active' && digitsOf(r.phone).endsWith(d) && !subs.linked.has(r.id))) {
+    try { await memo('sub_sync_now', 0, () => subSync({ force: true })); } catch (e) { console.error('checkinFind subSync', e.message); }
+    clearCache(); ({ list } = await find());
+  }
   return [200, { matches: list.map((m) => ({ id: m.id, name: list.length > 1 ? maskName(m.name) : m.name, active: m.stage !== '만료·이탈', has_photo: !!m.photo_path })) }];
 }
 
@@ -3191,7 +3301,7 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 const WRITES = ['checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
