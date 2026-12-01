@@ -1568,8 +1568,11 @@ async function recordSubPayment(t, members) {
     m = ins.data; members.push(m);
   }
   const kind = t.comeback ? '복귀' : await regKind(m.id, `${s.plan} 구독권`, '월구독', t.amount, t.day);
-  const end = addDaysYMD(addOneMonth(t.day), -1), today = todayKST();
-  const pass = await supabase.from('crm_passes').insert({ member_id: m.id, product_name: `${s.plan} 구독권`, category: '월구독', status: end < today ? '만료' : t.day > today ? '예정' : '사용 중', starts_on: t.day, ends_on: end, price_paid: t.amount, registered_on: t.day }).select('id').single();
+  // 첫 결제 후 시작일을 뒤로 미루면 관리자 페이지가 다음 결제일을 그만큼 미룬다 → 이용권은 결제일이 아니라 다음 결제일 기준으로 잡는다
+  let st = t.day, end = addDaysYMD(addOneMonth(t.day), -1);
+  const today = todayKST();
+  if (t.first && s.next_billing_date && s.next_billing_date > addOneMonth(t.day)) { st = addDaysYMD(ymdAddMonths(s.next_billing_date, -1), 1); end = addDaysYMD(s.next_billing_date, -1); if (st < t.day) st = t.day; }
+  const pass = await supabase.from('crm_passes').insert({ member_id: m.id, product_name: `${s.plan} 구독권`, category: '월구독', status: end < today ? '만료' : st > today ? '예정' : '사용 중', starts_on: st, ends_on: end, price_paid: t.amount, registered_on: t.day }).select('id').single();
   if (pass.error) throw pass.error;
   const addonTxt = (s.addons || []).map((a) => (a === 'locker' ? '락커' : a === 'wear' ? '운동복' : a)).join('·');
   const full = monthlyAmount(s.plan, s.addons) || t.amount;
@@ -1582,7 +1585,7 @@ async function recordSubPayment(t, members) {
   await supabase.from('crm_members').update({ lifetime_paid: life, updated_at: new Date().toISOString() }).eq('id', m.id);
   m.lifetime_paid = life;
   await syncMemberEnd(m.id);
-  await supabase.from('crm_events').insert({ member_id: m.id, kind: '월구독 결제', body: `${t.first ? '첫 결제' : t.restored ? '복구 결제' : '자동결제'} · ${s.plan}${(s.addons || []).length ? ` + ${(s.addons || []).map((a) => (a === 'locker' ? '락커' : a === 'wear' ? '운동복' : a)).join('·')}` : ''} · ${t.amount.toLocaleString()}원 · ${t.day} ~ ${end}` });
+  await supabase.from('crm_events').insert({ member_id: m.id, kind: '월구독 결제', body: `${t.first ? '첫 결제' : t.restored ? '복구 결제' : '자동결제'} · ${s.plan}${(s.addons || []).length ? ` + ${(s.addons || []).map((a) => (a === 'locker' ? '락커' : a === 'wear' ? '운동복' : a)).join('·')}` : ''} · ${t.amount.toLocaleString()}원 · ${st} ~ ${end}${st !== t.day ? ` (${+t.day.slice(5, 7)}.${+t.day.slice(8)} 결제)` : ''}` });
   return true;
 }
 // 구독 락커(애드온): 결제된 날까지 쓰게 끝나는 날을 맞추고, 구독이 끝나면 락커도 끝낸다
@@ -1629,6 +1632,42 @@ async function subLocker({ member_id, locker_no, staff }) {
   await supabase.from('crm_events').insert({ member_id, kind: '락커', body: `구독 락커 ${no}번 배정`, staff_name: staff ? String(staff).slice(0, 20) : null });
   clearCache();
   return member({ id: member_id });
+}
+
+// 락커를 결제했는데(락커 이용권) 그 기간에 배정된 락커 번호가 없는 것
+function lockerPendingOf(passes, lockers, today) {
+  const live = (lockers || []).filter((l) => l.billing !== '구독 애드온' && ['사용 중', '예정', '홀딩'].includes(l.status));
+  return (passes || []).filter((p) => /락커/.test(p.product_name || '') && ['사용 중', '예정', '홀딩'].includes(p.status) && (!p.ends_on || p.ends_on >= today)
+    && !live.some((l) => (!l.ends_on || !p.starts_on || l.ends_on >= p.starts_on) && (!p.ends_on || !l.starts_on || l.starts_on <= p.ends_on)))
+    .map((p) => ({ pass_id: p.id, product_name: p.product_name, starts_on: p.starts_on, ends_on: p.ends_on }));
+}
+// 결제만 해 둔 락커에 번호 배정: 기간은 결제한 락커 이용권 그대로, 결제는 새로 만들지 않는다
+async function lockerPlace({ pass_id, locker_no, staff }) {
+  const no = Math.round(Number(locker_no));
+  if (!pass_id || !no) return [400, { error: '락커 번호를 적어주세요' }];
+  const ps = await supabase.from('crm_passes').select('id,member_id,product_name,status,starts_on,ends_on,price_paid').eq('id', pass_id).maybeSingle();
+  if (ps.error) throw ps.error;
+  const p = ps.data;
+  if (!p || !/락커/.test(p.product_name || '')) return [400, { error: '락커 결제를 찾을 수 없어요' }];
+  if (!['사용 중', '예정', '홀딩'].includes(p.status)) return [400, { error: '끝났거나 환불된 락커 결제예요' }];
+  const today = todayKST();
+  const [lk, busy, mine] = await Promise.all([
+    supabase.from('crm_lockers').select('number,broken').eq('number', no).maybeSingle(),
+    supabase.from('crm_locker_assignments').select('member_id,starts_on,ends_on').eq('locker_no', no).in('status', ['사용 중', '예정', '홀딩']),
+    supabase.from('crm_locker_assignments').select('locker_no,starts_on,ends_on,billing,status').eq('member_id', p.member_id).in('status', ['사용 중', '예정', '홀딩']),
+  ]);
+  if (lk.error || busy.error || mine.error) throw lk.error || busy.error || mine.error;
+  if (!lk.data) return [400, { error: `${no}번 락커가 없어요` }];
+  if (lk.data.broken) return [400, { error: `${no}번 락커는 고장으로 표시돼 있어요` }];
+  if (!lockerPendingOf([p], mine.data, today).length) return [409, { error: '이 락커 결제는 이미 번호가 배정돼 있어요' }];
+  const s0 = p.starts_on || today, e0 = p.ends_on || null;
+  const other = busy.data.find((x) => x.member_id !== p.member_id && (!x.ends_on || x.ends_on >= s0) && (!e0 || !x.starts_on || x.starts_on <= e0));
+  if (other) return [409, { error: `${no}번은 다른 회원이 쓰고 있어요` }];
+  const { error } = await supabase.from('crm_locker_assignments').insert({ locker_no: no, member_id: p.member_id, status: s0 > today ? '예정' : '사용 중', starts_on: s0, ends_on: e0, price_paid: p.price_paid || null, billing: '기간 결제' });
+  if (error) throw error;
+  await supabase.from('crm_events').insert({ member_id: p.member_id, kind: '락커', body: `${no}번 락커 배정 · ${p.product_name} · ${s0}${e0 ? ` ~ ${e0}` : ''}`, staff_name: staff ? String(staff).slice(0, 20) : null });
+  clearCache();
+  return member({ id: p.member_id });
 }
 
 // ---------- 예약 작업 (서울 서버 예약 기능이 정해진 시간에 부른다) ----------
@@ -2697,6 +2736,7 @@ async function member({ id }) {
       subscription: sb ? { id: sb.id, name: sb.name, plan: sb.plan, addons: sb.addons || [], status: sb.status, next_billing_date: sb.next_billing_date, phone4: digitsOf(sb.phone).slice(-4), linked: safe.subscriber_id === sb.id } : null },
     passes: passes.data, payments: payments.data,
     lockers: lockers.data.map(({ lock_code, ...l }) => l),
+    lockerPending: lockerPendingOf(passes.data, lockers.data, today),
     inquiries: inquiries.data, events: events.data, weeks, attTotal: att.data.length, monthVisits: att.data.filter((x) => kstDate(x.checked_at).slice(0, 7) === today.slice(0, 7)).length,
   }];
 }
@@ -3102,7 +3142,7 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 const WRITES = ['checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
