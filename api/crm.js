@@ -2375,19 +2375,23 @@ async function salesYear({ year }) {
 const SORTS = ['reg', 'name', 'status', 'pass', 'left', 'visits', 'last'];
 const DB_SORT = { reg: 'first_started_on', name: 'name', left: 'ends_on', last: 'last_attended_on' };
 // 회원 목록 표에 보일 이용권 이름·처음 등록일·이번 달 출석 횟수를 붙인다
-async function withListExtras(rows, today) {
+async function withListExtras(rows, today, pre) {
+  if (pre) return listExtras(rows, today, [pre.passes || []], [pre.att || []], [pre.pt_pays || []]);
   const ids = rows.map((m) => m.id);
   const monthStart = new Date(Date.parse(`${today.slice(0, 7)}-01T00:00:00+09:00`)).toISOString();
   const chunks = []; for (let i = 0; i < ids.length; i += 150) chunks.push(ids.slice(i, i + 150));
-  const [ps, at, firsts, ptPays] = await Promise.all([
-    // PT는 만료가 없다(만료일 = 환불 기한, 남은 횟수는 계속 사용) → PT 이력이 있으면 모두 +PT 표시. 회원권 이름은 살아 있는 것만.
-    Promise.all(chunks.map((c) => selectAll(() => supabase.from('crm_passes').select('member_id,product_name,category,ends_on,registered_on,status').in('member_id', c).not('status', 'in', '("무효","환불")')))),
+  const [ps0, at, ptPays] = await Promise.all([
+    // 이용권 한 번에: PT는 만료가 없다(만료일 = 환불 기한, 남은 횟수는 계속 사용) → PT 이력이 있으면 +PT. 회원권 이름은 살아 있는 것만.
+    // 처음 등록한 날 = 문의에서 회원으로 전환된 날 (나중에 PT를 사도 안 바뀜, 환불한 것도 센다)
+    Promise.all(chunks.map((c) => selectAll(() => supabase.from('crm_passes').select('member_id,product_name,category,ends_on,registered_on,status').in('member_id', c).neq('status', '무효')))),
     Promise.all(chunks.map((c) => selectAll(() => supabase.from('crm_attendance').select('member_id,checked_at').in('member_id', c).gte('checked_at', monthStart)))),
-    // 처음 등록한 날 = 문의에서 회원으로 전환된 날 (나중에 PT를 사도 안 바뀜)
-    Promise.all(chunks.map((c) => selectAll(() => supabase.from('crm_passes').select('member_id,registered_on').in('member_id', c).neq('status', '무효')))),
     // 이용권 없이 매출장에만 있는 PT 결제도 PT 이력으로 본다
     Promise.all(chunks.map((c) => selectAll(() => supabase.from('crm_payments').select('member_id,item').in('member_id', c).like('item', 'PT%')))),
   ]);
+  return listExtras(rows, today, ps0, at, ptPays);
+}
+function listExtras(rows, today, ps0, at, ptPays) {
+  const firsts = ps0, ps = ps0.map((d) => d.filter((p) => p.status !== '환불'));
   const passName = {}, ptName = {}, visits = {}, regOn = {};
   firsts.forEach((d) => d.forEach((p) => { if (p.registered_on && p.registered_on <= today && (!regOn[p.member_id] || p.registered_on < regOn[p.member_id])) regOn[p.member_id] = p.registered_on; }));
   ps.forEach((d) => { d.forEach((p) => {
@@ -2425,6 +2429,20 @@ async function members({ q = '', stage = '', limit = 60, offset = 0, sort = '', 
   if (big) {
     // 유효 회원 전체(+이용권·출석)는 1분 동안 기억해 두고, 단계 칩·정렬을 바꿀 때는 다시 안 읽는다
     const base = await memo('members_big', 60000, async () => {
+      // 유효 회원 + 그 회원들의 이용권·이번 달 출석·PT 결제를 DB 한 번 왕복으로 받는다 (전에는 스무 번 넘게 왕복)
+      const [bd, subs0] = await Promise.all([
+        supabase.rpc('crm_member_list_bundle', { p_month_start: new Date(Date.parse(`${today.slice(0, 7)}-01T00:00:00+09:00`)).toISOString(), p_order: DB_SORT[key] || 'ends_on', p_asc: key === 'last' ? !asc : asc }),
+        subsMap(),
+      ]);
+      if (!bd.error && bd.data && Array.isArray(bd.data.members)) {
+        const b = bd.data, livePs = {};
+        (b.passes || []).forEach((p) => { if (ACTIVE_ST.includes(p.status)) (livePs[p.member_id] = livePs[p.member_id] || []).push(p); });
+        const tset = new Set(Object.entries(livePs).filter(([, l]) => l.every((p) => /체험|^PT ?3회$/.test(p.product_name || ''))).map(([k]) => k));
+        const all = markTrial(b.members.map((m) => decorate(m, today, subs0)), tset);
+        const live = all.filter((m) => m.stage !== '만료·이탈');
+        return { all, live: await withListExtras(live, today, b), expired: (b.expired || 0) + (all.length - live.length) };
+      }
+      if (bd.error) console.error('crm_member_list_bundle', bd.error.message); // 기능이 없거나 실패하면 예전 방식으로
       const [{ data, error }, subs, expiredDb, trialSet] = await Promise.all([
         query.range(0, 1999), subsMap(),
         supabase.from('crm_members').select('id', { count: 'exact', head: true }).eq('stage', '만료·이탈'),
