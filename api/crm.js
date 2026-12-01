@@ -1614,7 +1614,7 @@ async function subLocker({ member_id, locker_no, staff }) {
   const no = Math.round(Number(locker_no));
   if (!member_id || !no) return [400, { error: '락커 번호를 적어주세요' }];
   const [lk, busy, m, S] = await Promise.all([
-    supabase.from('crm_lockers').select('number,broken').eq('number', no).maybeSingle(),
+    ensureLocker(no).then((data) => ({ data, error: null })),
     supabase.from('crm_locker_assignments').select('member_id,ends_on').eq('locker_no', no).in('status', ['사용 중', '예정', '홀딩']),
     supabase.from('crm_members').select('*').eq('id', member_id).maybeSingle(),
     subsMap(),
@@ -1641,6 +1641,19 @@ function lockerPendingOf(passes, lockers, today) {
     && !live.some((l) => (!l.ends_on || !p.starts_on || l.ends_on >= p.starts_on) && (!p.ends_on || !l.starts_on || l.starts_on <= p.ends_on)))
     .map((p) => ({ pass_id: p.id, product_name: p.product_name, starts_on: p.starts_on, ends_on: p.ends_on }));
 }
+// 락커 판(첫 번호부터 세로 8칸씩)에는 보이는데 락커 목록에 아직 없는 번호면 목록에 넣는다
+async function ensureLocker(no) {
+  const { data, error } = await supabase.from('crm_lockers').select('number,broken').eq('number', no).maybeSingle();
+  if (error) throw error;
+  if (data) return data;
+  const all = await selectAll(() => supabase.from('crm_lockers').select('number'));
+  if (!all.length) return null;
+  const nums = all.map((l) => l.number), first = Math.min(...nums), last = first + Math.ceil((Math.max(...nums) - first + 1) / 8) * 8 - 1;
+  if (no < first || no > last) return null;
+  const ins = await supabase.from('crm_lockers').insert({ number: no, broken: false }).select('number,broken').single();
+  if (ins.error) throw ins.error;
+  return ins.data;
+}
 // 결제만 해 둔 락커에 번호 배정: 기간은 결제한 락커 이용권 그대로, 결제는 새로 만들지 않는다
 async function lockerPlace({ pass_id, locker_no, staff }) {
   const no = Math.round(Number(locker_no));
@@ -1652,7 +1665,7 @@ async function lockerPlace({ pass_id, locker_no, staff }) {
   if (!['사용 중', '예정', '홀딩'].includes(p.status)) return [400, { error: '끝났거나 환불된 락커 결제예요' }];
   const today = todayKST();
   const [lk, busy, mine] = await Promise.all([
-    supabase.from('crm_lockers').select('number,broken').eq('number', no).maybeSingle(),
+    ensureLocker(no).then((data) => ({ data, error: null })),
     supabase.from('crm_locker_assignments').select('member_id,starts_on,ends_on').eq('locker_no', no).in('status', ['사용 중', '예정', '홀딩']),
     supabase.from('crm_locker_assignments').select('locker_no,starts_on,ends_on,billing,status').eq('member_id', p.member_id).in('status', ['사용 중', '예정', '홀딩']),
   ]);
@@ -1820,7 +1833,7 @@ async function products() {
 }
 const ymdAddMonths = (iso, n) => { const d = new Date(Date.parse(iso)); const day = d.getUTCDate(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + n); const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate(); d.setUTCDate(Math.min(day, last)); d.setUTCDate(d.getUTCDate() - 1); return d.toISOString().slice(0, 10); };
 const normPhone = (p) => { const d = digitsOf(p); return d.length === 11 ? `${d.slice(0, 3)}-${d.slice(3, 7)}-${d.slice(7)}` : d.length === 10 ? `${d.slice(0, 3)}-${d.slice(3, 6)}-${d.slice(6)}` : null; };
-async function register({ inquiry_id, member_id, new_member, product_id, custom, starts_on, ends_on, sessions, trainer, locker_no, amount, discount_reason, method, split, method_note, kind, staff }) {
+async function register({ inquiry_id, member_id, new_member, product_id, custom, starts_on, ends_on, sessions, trainer, locker_no, months, amount, discount_reason, method, split, method_note, kind, staff }) {
   const st = staff ? String(staff).slice(0, 20) : null;
   // 1) 상품
   let prod = null;
@@ -1833,6 +1846,9 @@ async function register({ inquiry_id, member_id, new_member, product_id, custom,
     const cat = ['헬스 기간권', 'GX 무제한', 'PT', '체험', '부가'].includes(custom.category) ? custom.category : '헬스 기간권';
     prod = { id: null, category: cat, name: String(custom.name).trim().slice(0, 60), list_price: null, months: custom.months ? Math.max(1, Math.min(36, Math.round(+custom.months))) : null, sessions: custom.sessions ? Math.max(1, Math.min(200, Math.round(+custom.sessions))) : null };
   } else return [400, { error: '상품을 골라주세요' }];
+  // 락커는 몇 개월인지 골라서 산다 → 이용권 이름에 개월 수를 붙인다 (예: 개인락커 5개월)
+  const lm = months != null && months !== '' ? Math.max(1, Math.min(36, Math.round(+months))) : null;
+  if (lm && /락커/.test(prod.name)) prod = { ...prod, months: lm, name: /개월/.test(prod.name) ? prod.name : `${prod.name} ${lm}개월` };
   if (prod.category === '월구독') return [400, { error: '월구독은 홈페이지에서 가입해요 (자동결제)' }];
   // 2) 날짜·횟수
   const today = todayKST();
@@ -1848,9 +1864,12 @@ async function register({ inquiry_id, member_id, new_member, product_id, custom,
   const isLocker = /락커/.test(prod.name);
   const lockNo = locker_no != null && locker_no !== '' ? Math.round(+locker_no) : null;
   if (isLocker && lockNo != null) {
-    const { data, error } = await supabase.from('crm_lockers').select('number,broken').eq('number', lockNo).maybeSingle();
-    if (error) throw error;
+    const data = await ensureLocker(lockNo);
     if (!data) return [400, { error: `${lockNo}번 락커가 없어요` }];
+    if (data.broken) return [400, { error: `${lockNo}번 락커는 고장으로 표시돼 있어요` }];
+    const busy = await supabase.from('crm_locker_assignments').select('member_id,starts_on,ends_on').eq('locker_no', lockNo).in('status', ['사용 중', '예정', '홀딩']);
+    if (busy.error) throw busy.error;
+    if (busy.data.some((x) => x.member_id !== member_id && (!x.ends_on || x.ends_on >= s) && (!e || !x.starts_on || x.starts_on <= e))) return [409, { error: `${lockNo}번은 다른 회원이 쓰고 있어요` }];
   }
   // 3) 금액·결제 방법
   const amt = Math.round(Number(String(amount ?? '').replace(/[^\d]/g, '')));
@@ -2745,7 +2764,7 @@ async function member({ id }) {
 async function lockerBoard() {
   const today = todayKST();
   const [lockers, assigns] = await Promise.all([
-    selectAll(() => supabase.from('crm_lockers').select('number,room,broken').order('number')),
+    selectAll(() => supabase.from('crm_lockers').select('number,room,broken,lock_code,lock_code_at').order('number')),
     selectAll(() => supabase.from('crm_locker_assignments').select('locker_no,member_id,status,starts_on,ends_on,billing').in('status', ['사용 중', '예정', '홀딩', '만료'])),
   ]);
   const S = await subsMap();
@@ -2768,19 +2787,30 @@ async function lockerBoard() {
   const out = [];
   for (let n = first; n <= last; n++) {
     const a = by[n];
-    if (!a) { out.push({ number: n, state: meta[n] && meta[n].broken ? '고장' : '미배정' }); continue; }
+    const code = meta[n] ? { code: meta[n].lock_code || null, code_at: meta[n].lock_code_at || null } : { code: null, code_at: null };
+    if (!a) { out.push({ number: n, state: meta[n] && meta[n].broken ? '고장' : '미배정', ...code }); continue; }
     const left = a.ends_on ? daysBetween(today, a.ends_on) : null;
     // 월구독 락커(애드온)는 매달 자동결제로 이어지므로, 구독이 살아 있는 동안은 '임박'으로 띄우지 않는다
     const isSub = a.billing === '구독 애드온', sb = isSub ? subBy[a.member_id] : null;
     const auto = !!(sb && ['active', 'paused'].includes(sb.status) && (sb.addons || []).includes('locker') && a.status !== '만료');
     const state = a.status === '홀딩' ? '홀딩' : a.status === '예정' ? '예정' : auto ? '활성' : left !== null && left < 0 ? '만료' : left !== null && left <= 14 ? '임박' : '활성';
-    out.push({ number: n, state, name: names[a.member_id] || null, member_id: a.member_id, starts_on: a.starts_on, ends_on: a.ends_on, days_left: left, sub: isSub, auto, next_billing: auto ? sb.next_billing_date || null : null });
+    out.push({ number: n, state, name: names[a.member_id] || null, member_id: a.member_id, starts_on: a.starts_on, ends_on: a.ends_on, days_left: left, sub: isSub, auto, next_billing: auto ? sb.next_billing_date || null : null, ...code });
   }
   return [200, { today, rows: 8, lockers: out }];
 }
 
 // 락커 회수: 기간이 끝난 락커를 비우고 비밀번호를 바꾼 뒤 누른다. 그 락커의 '만료' 배정을 '해제'로 바꿔 빈 칸으로 돌린다 (쓰는 중인 락커는 안 된다)
-async function lockerReclaim({ locker_no, staff }) {
+// 락커 비밀번호: 실물 락커마다 하나. 회수할 때 바꾼 번호를 적는다
+async function lockerCode({ locker_no, code, staff }) {
+  const no = Math.round(Number(locker_no)), c = String(code ?? '').trim().slice(0, 20);
+  if (!no) return [400, { error: '락커 번호가 없어요' }];
+  const lk = await ensureLocker(no);
+  if (!lk) return [400, { error: `${no}번 락커가 없어요` }];
+  const { error } = await supabase.from('crm_lockers').update({ lock_code: c || null, lock_code_at: new Date().toISOString(), lock_code_by: staff ? String(staff).slice(0, 20) : null }).eq('number', no);
+  if (error) throw error;
+  return [200, { ok: true, locker_no: no, code: c || null }];
+}
+async function lockerReclaim({ locker_no, staff, code }) {
   const no = Number(locker_no);
   if (!Number.isInteger(no) || no <= 0) return [400, { error: '락커 번호가 없어요' }];
   // 락커 판과 같은 기준으로 본다: 판에서 '만료'로 보이는 락커만 회수할 수 있다
@@ -2795,6 +2825,7 @@ async function lockerReclaim({ locker_no, staff }) {
   const up = await supabase.from('crm_locker_assignments').update({ status: '해제', lock_code_changed_at: now }).in('id', data.map((a) => a.id));
   if (up.error) throw up.error;
   const last = data.slice().sort((a, b) => String(b.ends_on).localeCompare(String(a.ends_on)))[0];
+  if (code != null && String(code).trim()) await lockerCode({ locker_no: no, code, staff });
   if (last.member_id) await supabase.from('crm_events').insert({ member_id: last.member_id, kind: '락커', body: `${no}번 락커 회수 (${last.ends_on ? `${+last.ends_on.slice(5, 7)}.${+last.ends_on.slice(8)} 만료` : '만료'})`, staff_name: who });
   return [200, { ok: true, locker_no: no }];
 }
@@ -3142,7 +3173,7 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 const WRITES = ['checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
