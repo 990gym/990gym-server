@@ -1718,6 +1718,7 @@ async function cronRun({ job, key }) {
   else if (job === 'nightly') out = await statusSync();
   else if (job === 'report') out = await dailyReport();
   else if (job === 'weekly') out = await weeklyReport();
+  else if (job === 'sales') out = await salesReport();
   else return [400, { error: '알 수 없는 작업' }];
   await supabase.from('crm_settings').upsert({ key: `cron_${job}`, value: { at: new Date().toISOString(), ms: Date.now() - t0, out }, updated_at: new Date().toISOString() }, { onConflict: 'key' });
   return [200, { ok: true, job, ...(out || {}) }];
@@ -1791,21 +1792,57 @@ async function doneLog({ date } = {}) {
   items.forEach((x) => { by[x.by] = (by[x.by] || 0) + 1; const k = CONTACT_RESULTS.find((c) => String(x.result || '').startsWith(c)); if (k) res[k] = (res[k] || 0) + 1; });
   return [200, { date: d, today, total: items.length, by: Object.entries(by).sort((a, b) => b[1] - a[1]).map(([name, n]) => ({ name, n })), results: res, items }];
 }
+// 인포가 없는 날: 둘째·넷째 일요일(휴관), 평일 공휴일. 이런 날은 전날 매출이 입력되지 않으므로 낮 매출 알림을 건너뛰고, 다음 영업일에 묶어서 보낸다.
+// 평일 공휴일 목록은 우주항공청 월력요항 기준 (2027년분까지). 해가 바뀌면 다음 해 날짜를 추가한다.
+const HOLIDAYS_WEEKDAY = new Set(['2026-12-25',
+  '2027-01-01', '2027-02-08', '2027-02-09', '2027-03-01', '2027-05-03', '2027-05-05', '2027-05-13', '2027-07-19', '2027-08-16',
+  '2027-09-14', '2027-09-15', '2027-09-16', '2027-10-04', '2027-10-11', '2027-12-27']);
+const isClosedSunday = (ymd) => { const d = new Date(`${ymd}T00:00:00Z`); if (d.getUTCDay() !== 0) return false; const n = Math.ceil(d.getUTCDate() / 7); return n === 2 || n === 4; };
+const noInfoDay = (ymd) => isClosedSunday(ymd) || HOLIDAYS_WEEKDAY.has(ymd);
+const mdDow = (ymd) => `${+ymd.slice(5, 7)}/${+ymd.slice(8)}(${DOW[new Date(`${ymd}T00:00:00Z`).getUTCDay()]})`;
+// 밤 11시 30분: 그날 출석·연락만. 매출은 다음 날 오전에 입력되므로 여기서 빼고 낮 12시 알림(salesReport)으로 보낸다
 async function dailyReport() {
   const today = todayKST();
-  const startISO = new Date(Date.parse(`${today}T00:00:00+09:00`)).toISOString();
-  const [[, D], pays] = await Promise.all([dashboard(), paymentsRaw(startISO)]);
-  const sum = pays.reduce((a, p) => a + (p.amount || 0), 0), nNew = pays.filter((p) => p.kind === '신규').length, nRe = pays.filter((p) => p.kind === '재등록').length;
-  const open = D.tasks.filter((t) => !t.done).length, doneT = D.doneToday;
-  const pct = D.sales.target ? Math.round(D.sales.total / D.sales.target * 100) : null;
+  if (isClosedSunday(today)) return { skipped: '휴관일' };
+  const [, D] = await dashboard();
+  const open = D.tasks.filter((t) => !t.done).length;
   const [, L] = await doneLog({ date: today });
   const who = L.by.map((x) => `${x.name} ${x.n}`).join(', '), want = L.results['재등록 의사'];
   const lines = [
-    `매출 ${sum.toLocaleString()}원 · 신규 ${nNew} · 재등록 ${nRe}`,
-    `출석 ${D.attendance.today}명 · 연락 ${L.total}건${who ? ` (${who})` : ''}${want ? ` · 재등록 의사 ${want}` : ''} · ${open}건 남음`,
-    `이번 달 ${wonShort(D.sales.total)}${pct != null ? ` (목표의 ${pct}%)` : ''} · 만료 예정 ${D.stages['만료 예정'] || 0}명${D.totals.subFail ? ` · 결제 실패 ${D.totals.subFail}명` : ''}`,
+    `출석 ${D.attendance.today}명 · 연락 ${L.total}건${who ? ` (${who})` : ''}${want ? ` · 재등록 의사 ${want}` : ''}`,
+    `남은 할 일 ${open}건 · 만료 예정 ${D.stages['만료 예정'] || 0}명${D.totals.subFail ? ` · 결제 실패 ${D.totals.subFail}명` : ''}`,
+    '매출은 입력이 끝나는 다음 영업일 낮 12시에 보내요',
   ];
-  return pushReport({ title: `오늘 마감 · ${+today.slice(5, 7)}/${+today.slice(8)}(${DOW[new Date(`${today}T00:00:00Z`).getUTCDay()]})`, body: lines.join('\n'), tag: `report-${today}` });
+  const title = `오늘 마감 · ${mdDow(today)}`, body = lines.join('\n');
+  return { ...(await pushReport({ title, body, tag: `report-${today}` })), title, body };
+}
+// 낮 12시: 어제 매출 확정. 인포가 없던 날(휴관·공휴일)은 건너뛰고, 다음 영업일에 그동안의 날짜를 묶어서 보낸다 (최대 7일)
+async function salesReport() {
+  const today = todayKST(), y = addDaysYMD(today, -1);
+  if (noInfoDay(today)) return { skipped: '인포 없는 날' };
+  const st = await supabase.from('crm_settings').select('value').eq('key', 'report_sales').maybeSingle();
+  const through = st.data && st.data.value && st.data.value.through;
+  if (through && through >= y) return { skipped: '이미 보냄' };
+  let from = through ? addDaysYMD(through, 1) : y;
+  if (from < addDaysYMD(today, -7)) from = addDaysYMD(today, -7);
+  const sameMonth = y.slice(0, 7) === today.slice(0, 7);
+  const [pays, dash, monthPays] = await Promise.all([
+    paymentsRaw(kstStart(from), kstStart(today)),
+    sameMonth ? dashboard() : null,
+    sameMonth ? null : paymentsRaw(kstStart(`${y.slice(0, 7)}-01`), kstStart(today)),
+  ]);
+  const by = {}; pays.forEach((p) => { const d = kstDate(p.paid_at); (by[d] = by[d] || []).push(p); });
+  const dayLine = (d) => { const l = by[d] || []; const sum = l.reduce((a, p) => a + (p.amount || 0), 0);
+    return !l.length && isClosedSunday(d) ? '휴관' : `매출 ${sum.toLocaleString()}원 · 신규 ${l.filter((p) => p.kind === '신규').length} · 재등록 ${l.filter((p) => p.kind === '재등록').length}`; };
+  const days = []; for (let d = from; d <= y; d = addDaysYMD(d, 1)) days.push(d);
+  const lines = days.length === 1 ? [dayLine(y)] : days.map((d) => `${mdDow(d)} ${dayLine(d)}`);
+  if (!pays.length) lines.push('등록이 없었거나 아직 입력 전일 수 있어요');
+  if (sameMonth) { const D = dash[1], pct = D.sales.target ? Math.round(D.sales.total / D.sales.target * 100) : null; lines.push(`이번 달 ${wonShort(D.sales.total)}${pct != null ? ` (목표의 ${pct}%)` : ''}`); }
+  else lines.push(`${+y.slice(5, 7)}월 최종 ${wonShort(monthPays.reduce((a, p) => a + (p.amount || 0), 0))}`);
+  const title = days.length === 1 ? `어제 매출 확정 · ${mdDow(y)}` : `매출 확정 · ${mdDow(from)}~${mdDow(y)}`, body = lines.join('\n');
+  const out = await pushReport({ title, body, tag: `sales-${y}` });
+  await supabase.from('crm_settings').upsert({ key: 'report_sales', value: { through: y, at: new Date().toISOString() }, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+  return { ...out, from, through: y, title, body };
 }
 async function weeklyReport() {
   const today = todayKST();
@@ -1842,7 +1879,7 @@ async function reportPush({ endpoint, on }) {
   if (on === 'test') { const sub = await supabase.from('crm_push_subs').select('endpoint,p256dh,auth').eq('endpoint', ep).maybeSingle(); if (sub.data) { const r = await dailyReportMsg(); await pushSend(r, sub.data); } }
   return [200, { on: eps.has(ep), count: eps.size }];
 }
-async function dailyReportMsg() { const to = await reportTargets(); return { title: '매일 요약 받기가 켜졌어요', body: '매일 밤 11시 30분에 오늘 매출·출석·할 일을 보내드려요', tag: `report-test-${Date.now()}`, _n: to.length }; }
+async function dailyReportMsg() { const to = await reportTargets(); return { title: '매일 요약 받기가 켜졌어요', body: '밤 11시 30분에 출석·연락을, 다음 날 낮 12시에 어제 매출을 보내드려요', tag: `report-test-${Date.now()}`, _n: to.length }; }
 
 // ---------- 등록·결제 입력 ----------
 async function products() {
