@@ -234,10 +234,13 @@ function buildTasks(all, today, inGym, passByMember) {
         action: cancel ? '쉬어가기 안내' : d <= 7 ? '재등록 직접 안내' : '재등록 안내 문자', group: d <= 3 ? '지금 바로' : d <= 7 ? '오늘 안에' : '이번 주 안에' });
     } else if (m.stage === '미출석' && !m.holding) {
       const a = m.days_absent;
-      if (a != null && a >= 14 && a <= 20) out.push({ ...base, key: `abs14:${m.id}:${m.last_attended_on}`, kind: '미출석', stage: '미출석', tag: '2주',
-        title: `${a}일째 안 오셨어요`, sub: [prod(m), lastTxt(m)], action: '안부 문자', group: '이번 주 안에' });
-      else if (a != null && a >= 30 && a <= 37) out.push({ ...base, key: `abs30:${m.id}:${m.last_attended_on}`, kind: '미출석', stage: '미출석', tag: '장기',
-        title: `${a}일째 안 오셨어요`, sub: [prod(m), lastTxt(m)], action: '홀딩·연장 제안', group: '이번 주 안에' });
+      const subOn = m.sub === '구독 중'; // 월구독은 언제든 해지할 수 있어서 2주 미출석을 더 급하게 본다
+      if (a != null && a >= 14 && a <= 29) out.push({ ...base, key: `abs14:${m.id}:${m.last_attended_on}`, kind: '미출석', stage: '미출석', tag: '2주',
+        title: `${a}일째 안 오셨어요`, sub: [prod(m), lastTxt(m)], action: '안부 문자', group: subOn ? '오늘 안에' : '이번 주 안에' });
+      else if (a != null && a >= 30 && a <= 89) out.push({ ...base, key: `abs30:${m.id}:${m.last_attended_on}`, kind: '미출석', stage: '미출석', tag: '1달',
+        title: `${a}일째 안 오셨어요`, sub: [prod(m), lastTxt(m)], action: subOn ? '쉬어가기 안내' : '홀딩·연장 제안', group: '이번 주 안에' });
+      else if (a != null && a >= 90 && a <= 179) out.push({ ...base, key: `abs90:${m.id}:${m.last_attended_on}`, kind: '미출석', stage: '미출석', tag: '3달',
+        title: `${a}일째 안 오셨어요`, sub: [prod(m), lastTxt(m)], action: subOn ? '안부 전화 · 쉬어가기 제안' : '안부 전화 · 홀딩 제안', group: '이번 주 안에' });
       else if (a == null && m.first_started_on) {
         const s = daysBetween(m.first_started_on, today);
         if (s >= 14 && s <= 30) out.push({ ...base, key: `nov:${m.id}:${m.first_started_on}`, kind: '미출석', stage: '미출석', tag: '첫 방문 없음',
@@ -426,9 +429,9 @@ async function dashboardRaw() {
 }
 
 // ---------- 할 일 완료 ----------
-const TASK_KEY = /^(exp|pay|abs14|abs30|nov|new|lapse|inq|lockx|rv):[0-9a-f-]{36}:[0-9-]{0,10}$/;
+const TASK_KEY = /^(exp|pay|abs14|abs30|abs90|nov|new|lapse|inq|lockx|rv):[0-9a-f-]{36}:[0-9-]{0,10}$/;
 const TASK_RESULTS = ['연락 완료', '문자 보냄', '직접 만남', '재등록 의사 있음', '거절', '안 받음'];
-const TASK_LABEL = { exp: '재등록 안내', pay: '결제 실패 안내', abs14: '미출석 안부', abs30: '장기 미출석 연락', nov: '첫 방문 연락', new: '신규 안부', lapse: '복귀 안내', inq: '리턴 연락', lockx: '락커 정리', rv: '방문 약속 연락' };
+const TASK_LABEL = { exp: '재등록 안내', pay: '결제 실패 안내', abs14: '미출석 안부', abs30: '1달 미출석 연락', abs90: '3달 미출석 연락', nov: '첫 방문 연락', new: '신규 안부', lapse: '복귀 안내', inq: '리턴 연락', lockx: '락커 정리', rv: '방문 약속 연락' };
 async function taskSnooze({ key, staff, days = 1 }) {
   if (!TASK_KEY.test(String(key || ''))) return [400, { error: '할 일 정보가 맞지 않아요' }];
   const name = String(staff || '').trim();
@@ -1115,7 +1118,7 @@ async function todayQueue() {
   });
   (d.tasks || []).forEach((t) => {
     if (t.snoozed) return;
-    if (t.member_id && rv.has(t.member_id) && /^(exp|abs14|abs30|nov|new):/.test(t.key)) return; // 재등록 줄에서 이미 챙김
+    if (t.member_id && rv.has(t.member_id) && /^(exp|abs14|abs30|abs90|nov|new):/.test(t.key)) return; // 재등록 줄에서 이미 챙김
     items.push({ key: t.key, kind: t.kind, member_id: t.member_id, inquiry_id: t.inquiry_id || null, name: t.name, phone: t.phone, in_gym: t.in_gym,
       verb: t.in_gym ? 'meet' : /문자/.test(t.action) ? 'text' : 'call',
       sms: smsKeyOf(t.key, t.tag), tag: t.tag, why: [t.title, ...(t.sub || []).slice(0, 1)].join(' · '), action: t.action, stake: null, due: t.in_gym ? 'now' : DUE_OF[t.group] || 'week',
