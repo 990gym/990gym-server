@@ -1836,7 +1836,7 @@ async function products() {
 }
 const ymdAddMonths = (iso, n) => { const d = new Date(Date.parse(iso)); const day = d.getUTCDate(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + n); const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate(); d.setUTCDate(Math.min(day, last)); d.setUTCDate(d.getUTCDate() - 1); return d.toISOString().slice(0, 10); };
 const normPhone = (p) => { const d = digitsOf(p); return d.length === 11 ? `${d.slice(0, 3)}-${d.slice(3, 7)}-${d.slice(7)}` : d.length === 10 ? `${d.slice(0, 3)}-${d.slice(3, 6)}-${d.slice(6)}` : null; };
-async function register({ inquiry_id, member_id, new_member, product_id, custom, starts_on, ends_on, sessions, trainer, locker_no, months, amount, discount_reason, method, split, method_note, kind, staff }) {
+async function register({ inquiry_id, member_id, new_member, product_id, custom, starts_on, ends_on, sessions, trainer, locker_no, months, amount, discount_reason, method, split, method_note, kind, staff, paid_on }) {
   const st = staff ? String(staff).slice(0, 20) : null;
   // 1) 상품
   let prod = null;
@@ -1888,6 +1888,12 @@ async function register({ inquiry_id, member_id, new_member, product_id, custom,
     if (!PAY_METHODS.includes(method)) return [400, { error: '결제 방법을 골라주세요' }];
     m0 = method;
   }
+  // 결제일: 기본은 오늘(지금 시각). 다른 날을 고르면 그날 낮 12시로 기록 (매출장 날짜가 바뀌지 않게)
+  const pd = paid_on ? String(paid_on) : today;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(pd) || isNaN(new Date(`${pd}T00:00:00+09:00`))) return [400, { error: '결제일을 다시 골라 주세요' }];
+  if (pd > today) return [400, { error: '결제일은 오늘 이후로 할 수 없어요' }];
+  if (pd < addDaysYMD(today, -366)) return [400, { error: '결제일은 1년 안으로 골라 주세요' }];
+  const paidAt = pd === today ? new Date().toISOString() : new Date(`${pd}T12:00:00+09:00`).toISOString();
   // 4) 회원 (새 회원이면 만든다)
   let mid = member_id, created = false;
   if (!mid) {
@@ -1922,7 +1928,7 @@ async function register({ inquiry_id, member_id, new_member, product_id, custom,
       category: prod.category === 'GX 무제한' ? 'GX' : prod.category,
       status: s > today ? '예정' : '사용 중', starts_on: s, ends_on: e,
       total_count: cnt || null, remaining_count: cnt || null, trainer: isPT && trainer ? String(trainer).slice(0, 20) : null,
-      price_paid: amt, registered_on: today,
+      price_paid: amt, registered_on: pd,
     }).select('id').single();
     if (pass.error) throw pass.error;
     undo.push(() => supabase.from('crm_passes').delete().eq('id', pass.data.id));
@@ -1930,7 +1936,7 @@ async function register({ inquiry_id, member_id, new_member, product_id, custom,
     const pay = await supabase.from('crm_payments').insert({
       member_id: mid, pass_id: pass.data.id, list_price: prod.list_price, amount: amt,
       discount_reason: discount_reason ? String(discount_reason).slice(0, 100) : null,
-      method: m0, method_split: sp, method_note: note, kind: k, staff_name: st,
+      method: m0, method_split: sp, method_note: note, kind: k, staff_name: st, paid_at: paidAt,
     }).select('id').single();
     if (pay.error) throw pay.error;
     undo.push(() => supabase.from('crm_payments').delete().eq('id', pay.data.id));
@@ -1948,7 +1954,7 @@ async function register({ inquiry_id, member_id, new_member, product_id, custom,
     await syncMemberEnd(mid);
     try { const ph = await supabase.from('crm_members').select('phone').eq('id', mid).single(); await linkInquiries(mid, ph.data && ph.data.phone, inquiry_id); } catch (e) { console.error('linkInquiries', e.message); }
     const how = sp ? Object.entries(sp).map(([a, b]) => `${a} ${b.toLocaleString()}원`).join(' + ') : m0 || '';
-    await supabase.from('crm_events').insert({ member_id: mid, kind: '등록', body: `${k} · ${prod.name} · ${amt.toLocaleString()}원${how ? ` (${how})` : ''}${note ? ` · ${note}` : ''}${lockNo != null && isLocker ? ` · ${lockNo}번 락커` : ''} · ${s}${e ? ` ~ ${e}` : ''}`.slice(0, 500), staff_name: st });
+    await supabase.from('crm_events').insert({ member_id: mid, kind: '등록', body: `${k} · ${prod.name} · ${amt.toLocaleString()}원${how ? ` (${how})` : ''}${note ? ` · ${note}` : ''}${lockNo != null && isLocker ? ` · ${lockNo}번 락커` : ''} · ${s}${e ? ` ~ ${e}` : ''}${pd !== today ? ` · 결제일 ${+pd.slice(5, 7)}.${+pd.slice(8)}` : ''}`.slice(0, 500), staff_name: st });
     clearCache();
     const [code, body] = await member({ id: mid });
     return [code, { ...body, registered: { pass_id: pass.data.id, payment_id: pay.data.id, created } }];
