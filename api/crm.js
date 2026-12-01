@@ -357,9 +357,21 @@ async function dashboardRaw() {
   // 할 일
   const passName = Object.fromEntries(Object.entries(mainPass).map(([id, p]) => [id, p.product_name]));
   const tasks = buildTasks(all, today, inGym, passName);
-  // 기간 락커가 끝났는데 아직 정리(비우기·비밀번호 변경) 안 한 락커 (끝난 뒤 14일 안)
-  const lx = await supabase.from('crm_locker_assignments').select('locker_no,member_id,ends_on,lock_code_changed_at').eq('status', '만료').eq('billing', '기간 결제').gte('ends_on', addDaysYMD(today, -14)).lt('ends_on', today);
+  // 기간 락커가 곧 끝나는 분 (7일 안): 연장 안내. 회원권도 2주 안에 끝나면 재등록 상담 때 같이 하므로 따로 안 띄운다
+  assigns.forEach((x) => {
+    if ((x.status || '사용 중') !== '사용 중' || x.billing !== '기간 결제' || !x.ends_on) return;
+    const d = daysBetween(today, x.ends_on); if (d < 0 || d > 7) return;
+    const m = byId[x.member_id]; if (!m) return;
+    if (m.ends_on && daysBetween(today, m.ends_on) >= 0 && daysBetween(today, m.ends_on) <= 14) return;
+    if (assigns.some((a) => a.locker_no === x.locker_no && a.member_id === x.member_id && a.status === '예정')) return; // 이미 연장해 둠
+    tasks.push({ key: `locke:${m.id}:${x.ends_on}`, member_id: m.id, name: m.name, phone: m.phone, in_gym: inGym[m.id] || null, kind: '락커', stage: m.stage, tag: `${x.locker_no}번 락커 · ${d === 0 ? '오늘 끝' : `D-${d}`}`,
+      title: d === 0 ? '락커가 오늘 끝나요' : `락커가 ${d}일 뒤 끝나요`, sub: [`${x.locker_no}번 락커`, `${+x.ends_on.slice(5, 7)}.${+x.ends_on.slice(8)} 만료`], action: '락커 연장 안내 문자', group: '이번 주 안에' });
+  });
+  // 기간 락커가 끝났는데 아직 정리(비우기·비밀번호 변경) 안 한 락커: 정리하거나 회수할 때까지 계속 띄운다 (락커판의 '만료'와 같은 기준)
+  const lx = await supabase.from('crm_locker_assignments').select('locker_no,member_id,ends_on,lock_code_changed_at').eq('status', '만료').eq('billing', '기간 결제').lt('ends_on', today).order('ends_on', { ascending: false });
+  const lxSeen = new Set();
   if (!lx.error) lx.data.forEach((x) => {
+    if (lxSeen.has(x.locker_no)) return; lxSeen.add(x.locker_no); // 락커마다 가장 최근 것만
     const m = byId[x.member_id]; if (!m) return;
     if (assigns.some((a) => a.locker_no === x.locker_no)) return; // 다시 등록했거나 다른 분이 쓰는 중
     if (x.lock_code_changed_at && kstDate(x.lock_code_changed_at) >= x.ends_on) return;
@@ -429,9 +441,9 @@ async function dashboardRaw() {
 }
 
 // ---------- 할 일 완료 ----------
-const TASK_KEY = /^(exp|pay|abs14|abs30|abs90|nov|new|lapse|inq|lockx|rv):[0-9a-f-]{36}:[0-9-]{0,10}$/;
+const TASK_KEY = /^(exp|pay|abs14|abs30|abs90|nov|new|lapse|inq|lockx|locke|rv):[0-9a-f-]{36}:[0-9-]{0,10}$/;
 const TASK_RESULTS = ['연락 완료', '문자 보냄', '직접 만남', '재등록 의사 있음', '거절', '안 받음'];
-const TASK_LABEL = { exp: '재등록 안내', pay: '결제 실패 안내', abs14: '미출석 안부', abs30: '1달 미출석 연락', abs90: '3달 미출석 연락', nov: '첫 방문 연락', new: '신규 안부', lapse: '복귀 안내', inq: '리턴 연락', lockx: '락커 정리', rv: '방문 약속 연락' };
+const TASK_LABEL = { exp: '재등록 안내', pay: '결제 실패 안내', abs14: '미출석 안부', abs30: '1달 미출석 연락', abs90: '3달 미출석 연락', nov: '첫 방문 연락', new: '신규 안부', lapse: '복귀 안내', inq: '리턴 연락', lockx: '락커 정리', locke: '락커 연장 안내', rv: '방문 약속 연락' };
 async function taskSnooze({ key, staff, days = 1 }) {
   if (!TASK_KEY.test(String(key || ''))) return [400, { error: '할 일 정보가 맞지 않아요' }];
   const name = String(staff || '').trim();
@@ -1019,7 +1031,7 @@ async function renewEngine({ refresh } = {}) {
   const S = await subsMap();
   const mById = Object.fromEntries(members.filter((m) => { const ss = subState(subOf(m, S), today, m, S); return !(ss && (ss.kind === '구독 중' || ss.kind === '쉬어가기')); }).map((m) => [m.id, m]));
   const inGym = {}; (recentAtt.data || []).forEach((a) => { inGym[a.member_id] = dayKST(a.checked_at) === today ? new Date(Date.parse(a.checked_at) + 9 * 3600e3).toISOString().slice(11, 16) : null; });
-  const lastTask = {}; tasks.filter((t) => t.kind !== 'snooze' && t.kind !== 'lockx').forEach((t) => { if (!lastTask[t.member_id] || t.done_at > lastTask[t.member_id].done_at) lastTask[t.member_id] = t; });
+  const lastTask = {}; tasks.filter((t) => t.kind !== 'snooze' && t.kind !== 'lockx' && t.kind !== 'locke').forEach((t) => { if (!lastTask[t.member_id] || t.done_at > lastTask[t.member_id].done_at) lastTask[t.member_id] = t; });
   const prices = {}; passes.forEach((p) => { if (Number(p.price_paid) > 0) (prices[p.product_name] = prices[p.product_name] || []).push(Number(p.price_paid)); });
   const medOf = Object.fromEntries(Object.entries(prices).map(([k, v]) => { v.sort((x, y) => x - y); return [k, v[Math.floor(v.length / 2)]]; }));
   // 회원마다 지금 쓰는 기간권 중 가장 늦게 끝나는 것 (60일 안에 끝나는 회원만)
@@ -1043,7 +1055,7 @@ async function renewEngine({ refresh } = {}) {
   // 연락 기록: 판정하지 않고 사실 세 가지를 나란히 센다 — 직원이 고른 결과 / 그 뒤 7일 안 방문 / 그 뒤 결제
   const since = new Date(Date.now() - 30 * DAY).toISOString(), byResult = {};
   let done = 0, visited = 0, waiting = 0, paid = 0;
-  tasks.filter((t) => t.done_at >= since && t.kind !== 'snooze' && t.kind !== 'lockx').forEach((t) => {
+  tasks.filter((t) => t.done_at >= since && t.kind !== 'snooze' && t.kind !== 'lockx' && t.kind !== 'locke').forEach((t) => {
     const d0 = dayKST(t.done_at), d7 = addDaysYMD(d0, 7), set = att[t.member_id];
     const hit = !!(set && [...set].some((d) => d > d0 && d <= d7)), pd = paidAfter(t.member_id, t.done_at);
     const k = (t.result || '').split(' · ')[0] || '결과 안 적음'; byResult[k] = byResult[k] || { n: 0, visited: 0, paid: 0 };
@@ -1070,6 +1082,7 @@ const SMS_DEFAULT = [
   { key: 'new', title: '신규 · 첫 방문 전', body: '{이름}님, 990짐이에요. 등록하시고 아직 못 뵌 것 같아요. 첫 방문 때 기구 사용법부터 같이 봐 드릴게요. 편한 날 알려 주세요.' },
   { key: 'lapse', title: '만료 후 복귀', body: '{이름}님, 990짐이에요. 그동안 함께해 주셔서 감사했어요. 다시 운동 생각나실 때 편하게 연락 주세요.' },
   { key: 'inq', title: '문의 리턴', body: '{이름}님, 990짐이에요. 지난번 문의 주셔서 감사해요. 궁금한 점 있으시면 편하게 물어봐 주세요.' },
+  { key: 'lock_soon', title: '락커 만료 예정', body: '{이름}님, 990짐이에요. 락커 이용 기간이 곧 끝나요. 계속 쓰시려면 인포에서 연장 도와드릴게요.' },
   { key: 'lock', title: '락커 기간 만료', body: '{이름}님, 990짐이에요. 락커 이용 기간이 끝났어요. 연장하시거나 짐을 비워 주시면 감사하겠어요.' },
 ];
 async function smsMap() {
@@ -1085,7 +1098,7 @@ async function smsTemplatesSave({ templates }) {
   if (error) throw error;
   return smsTemplates();
 }
-const smsKeyOf = (key, tag) => { const k = String(key).split(':')[0]; return k === 'exp' ? (/해지/.test(tag || '') ? 'cancel' : 'exp') : k === 'pay' ? 'pay' : /^abs/.test(k) ? 'abs' : k === 'nov' || k === 'new' ? 'new' : k === 'lapse' ? 'lapse' : k === 'inq' ? 'inq' : /^lock/.test(k) ? 'lock' : 'rv_low'; };
+const smsKeyOf = (key, tag) => { const k = String(key).split(':')[0]; return k === 'exp' ? (/해지/.test(tag || '') ? 'cancel' : 'exp') : k === 'pay' ? 'pay' : /^abs/.test(k) ? 'abs' : k === 'nov' || k === 'new' ? 'new' : k === 'lapse' ? 'lapse' : k === 'inq' ? 'inq' : k === 'locke' ? 'lock_soon' : /^lock/.test(k) ? 'lock' : 'rv_low'; };
 
 // ---------- 오늘: 할 일은 한 줄 (제1원리) ----------
 // 원자 5개(고객·이용권·방문·결제·연락)에서 나온 '지금 해야 할 연락'만 남긴다.
