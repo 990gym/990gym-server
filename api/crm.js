@@ -1889,65 +1889,86 @@ async function products() {
 }
 const ymdAddMonths = (iso, n) => { const d = new Date(Date.parse(iso)); const day = d.getUTCDate(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + n); const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate(); d.setUTCDate(Math.min(day, last)); d.setUTCDate(d.getUTCDate() - 1); return d.toISOString().slice(0, 10); };
 const normPhone = (p) => { const d = digitsOf(p); return d.length === 11 ? `${d.slice(0, 3)}-${d.slice(3, 7)}-${d.slice(7)}` : d.length === 10 ? `${d.slice(0, 3)}-${d.slice(3, 6)}-${d.slice(6)}` : null; };
-async function register({ inquiry_id, member_id, new_member, product_id, custom, starts_on, ends_on, sessions, trainer, locker_no, months, amount, discount_reason, method, split, method_note, kind, staff, paid_on }) {
-  const st = staff ? String(staff).slice(0, 20) : null;
-  // 1) 상품
+// 등록 한 건에 담긴 상품 하나를 확인한다 (상품·기간·횟수·락커·금액). 문제가 있으면 { err: [코드, 본문] }
+async function regItem(it, member_id, today) {
+  const { product_id, custom, starts_on, ends_on, sessions, trainer, locker_no, months, amount, discount_reason, lock_code } = it || {};
   let prod = null;
   if (product_id) {
     const { data, error } = await supabase.from('crm_products').select('*').eq('id', product_id).maybeSingle();
     if (error) throw error;
-    if (!data) return [400, { error: '상품을 다시 골라주세요' }];
+    if (!data) return { err: [400, { error: '상품을 다시 골라주세요' }] };
     prod = data;
   } else if (custom && String(custom.name || '').trim()) {
     const cat = ['헬스 기간권', 'GX 무제한', 'PT', '체험', '부가'].includes(custom.category) ? custom.category : '헬스 기간권';
     prod = { id: null, category: cat, name: String(custom.name).trim().slice(0, 60), list_price: null, months: custom.months ? Math.max(1, Math.min(36, Math.round(+custom.months))) : null, sessions: custom.sessions ? Math.max(1, Math.min(200, Math.round(+custom.sessions))) : null };
-  } else return [400, { error: '상품을 골라주세요' }];
+  } else return { err: [400, { error: '상품을 골라주세요' }] };
   // 락커는 몇 개월인지 골라서 산다 → 이용권 이름에 개월 수를 붙인다 (예: 개인락커 5개월)
   const lm = months != null && months !== '' ? Math.max(1, Math.min(36, Math.round(+months))) : null;
   if (lm && /락커/.test(prod.name)) prod = { ...prod, months: lm, name: /개월/.test(prod.name) ? prod.name : `${prod.name} ${lm}개월` };
-  if (prod.category === '월구독') return [400, { error: '월구독은 홈페이지에서 가입해요 (자동결제)' }];
-  // 2) 날짜·횟수
-  const today = todayKST();
+  if (prod.category === '월구독') return { err: [400, { error: '월구독은 홈페이지에서 가입해요 (자동결제)' }] };
   const s = starts_on || today;
-  if (!isDate(s)) return [400, { error: '시작일을 다시 확인해주세요' }];
+  if (!isDate(s)) return { err: [400, { error: `${prod.name}: 시작일을 다시 확인해주세요` }] };
+  const amt = Math.round(Number(String(amount ?? '').replace(/[^\d]/g, '')));
+  if (!Number.isFinite(amt) || amt < 0 || amt > 50000000) return { err: [400, { error: `${prod.name}: 금액을 다시 확인해주세요` }] };
   const isPT = salesGroup(prod.name, prod.category) === 'PT';
   // 체험(체험 PT 3회 등)은 시작일부터 14일이 만료
-  let e = ends_on || (prod.months ? ymdAddMonths(s, prod.months) : (prod.category === '체험' || isTrialPT(prod.name, Number(String(amount ?? '').replace(/[^\d]/g, ''))) ? addDaysYMD(s, 13) : null));
-  if (e && !isDate(e)) return [400, { error: '만료일을 다시 확인해주세요' }];
-  if (e && e < s) return [400, { error: '만료일이 시작일보다 빨라요' }];
+  const e = ends_on || (prod.months ? ymdAddMonths(s, prod.months) : (prod.category === '체험' || isTrialPT(prod.name, amt) ? addDaysYMD(s, 13) : null));
+  if (e && !isDate(e)) return { err: [400, { error: `${prod.name}: 만료일을 다시 확인해주세요` }] };
+  if (e && e < s) return { err: [400, { error: `${prod.name}: 만료일이 시작일보다 빨라요` }] };
   const cnt = sessions != null && sessions !== '' ? Math.max(1, Math.min(200, Math.round(+sessions))) : prod.sessions;
-  if (isPT && !cnt) return [400, { error: 'PT 횟수를 적어주세요' }];
+  if (isPT && !cnt) return { err: [400, { error: 'PT 횟수를 적어주세요' }] };
   const isLocker = /락커/.test(prod.name);
   const lockNo = locker_no != null && locker_no !== '' ? Math.round(+locker_no) : null;
   if (isLocker && lockNo != null) {
     const data = await ensureLocker(lockNo);
-    if (!data) return [400, { error: `${lockNo}번 락커가 없어요` }];
-    if (data.broken) return [400, { error: `${lockNo}번 락커는 고장으로 표시돼 있어요` }];
+    if (!data) return { err: [400, { error: `${lockNo}번 락커가 없어요` }] };
+    if (data.broken) return { err: [400, { error: `${lockNo}번 락커는 고장으로 표시돼 있어요` }] };
     const busy = await supabase.from('crm_locker_assignments').select('member_id,starts_on,ends_on').eq('locker_no', lockNo).in('status', ['사용 중', '예정', '홀딩']);
     if (busy.error) throw busy.error;
-    if (busy.data.some((x) => x.member_id !== member_id && (!x.ends_on || x.ends_on >= s) && (!e || !x.starts_on || x.starts_on <= e))) return [409, { error: `${lockNo}번은 다른 회원이 쓰고 있어요` }];
+    if (busy.data.some((x) => x.member_id !== member_id && (!x.ends_on || x.ends_on >= s) && (!e || !x.starts_on || x.starts_on <= e))) return { err: [409, { error: `${lockNo}번은 다른 회원이 쓰고 있어요` }] };
   }
-  // 3) 금액·결제 방법
-  const amt = Math.round(Number(String(amount ?? '').replace(/[^\d]/g, '')));
-  if (!Number.isFinite(amt) || amt < 0 || amt > 50000000) return [400, { error: '금액을 다시 확인해주세요' }];
-  let m0 = null, sp = null;
+  const code = isLocker && lockNo != null && lock_code != null && String(lock_code).trim() ? String(lock_code).trim().slice(0, 20) : null;
+  return { prod, s, e, cnt, isPT, isLocker, lockNo, amt, code, trainer: isPT && trainer ? String(trainer).slice(0, 20) : null, reason: discount_reason ? String(discount_reason).slice(0, 100) : null };
+}
+// 등록: 상품 하나, 또는 extras에 담긴 상품까지 한 번에 (회원권 + 락커 + 운동복 + PT …). 결제 방법·결제일·담당은 한 번만 받고, 이용권·결제 기록은 상품마다 따로 만든다.
+async function register({ inquiry_id, member_id, new_member, product_id, custom, starts_on, ends_on, sessions, trainer, locker_no, months, amount, discount_reason, method, split, method_note, kind, staff, paid_on, lock_code, extras }) {
+  const st = staff ? String(staff).slice(0, 20) : null;
+  const today = todayKST();
+  // 1) 상품들
+  const raw = [{ product_id, custom, starts_on, ends_on, sessions, trainer, locker_no, months, amount, discount_reason, lock_code }, ...(Array.isArray(extras) ? extras.slice(0, 7) : [])];
+  const items = [];
+  for (const r of raw) { const it = await regItem(r, member_id, today); if (it.err) return it.err; items.push(it); }
+  const lockNos = items.filter((x) => x.isLocker && x.lockNo != null).map((x) => x.lockNo);
+  if (new Set(lockNos).size !== lockNos.length) return [400, { error: '같은 락커 번호를 두 번 골랐어요' }];
+  const main = items[0], multi = items.length > 1;
+  // 2) 금액·결제 방법 (합계 기준)
+  const total = items.reduce((a, x) => a + x.amt, 0);
+  if (total > 50000000) return [400, { error: '금액을 다시 확인해주세요' }];
+  let pots = null; // 나눠 낸 경우: 결제 방법별 금액
   if (method === '나눠서') {
     const parts = PAY_METHODS.map((k) => [k, Math.round(Number(String((split || {})[k] ?? '').replace(/[^\d]/g, '')) || 0)]).filter(([, v]) => v > 0);
     if (parts.length < 2) return [400, { error: '나눠서 낸 금액을 두 가지 이상 적어주세요' }];
     const sum = parts.reduce((a, [, v]) => a + v, 0);
-    if (sum !== amt) return [400, { error: `나눠 낸 합계(${sum.toLocaleString()}원)가 결제 금액(${amt.toLocaleString()}원)과 달라요` }];
-    m0 = parts.map(([k]) => k).join('+'); sp = Object.fromEntries(parts);
-  } else if (amt > 0) {
-    if (!PAY_METHODS.includes(method)) return [400, { error: '결제 방법을 골라주세요' }];
-    m0 = method;
-  }
+    if (sum !== total) return [400, { error: `나눠 낸 합계(${sum.toLocaleString()}원)가 결제 금액(${total.toLocaleString()}원)과 달라요` }];
+    pots = parts;
+  } else if (total > 0 && !PAY_METHODS.includes(method)) return [400, { error: '결제 방법을 골라주세요' }];
+  // 상품별 결제 방법: 나눠 낸 금액은 담은 순서대로 채운다 (방법별 합계와 상품별 금액이 모두 정확히 맞는다)
+  const left = pots ? pots.map(([k, v]) => [k, v]) : null;
+  items.forEach((it) => {
+    it.m0 = null; it.sp = null;
+    if (it.amt <= 0) return;
+    if (!left) { it.m0 = method; return; }
+    let need = it.amt; const got = [];
+    for (const pot of left) { if (need <= 0) break; const take = Math.min(pot[1], need); if (take > 0) { got.push([pot[0], take]); pot[1] -= take; need -= take; } }
+    if (got.length === 1) it.m0 = got[0][0]; else { it.m0 = got.map(([k]) => k).join('+'); it.sp = Object.fromEntries(got); }
+  });
   // 결제일: 기본은 오늘(지금 시각). 다른 날을 고르면 그날 낮 12시로 기록 (매출장 날짜가 바뀌지 않게)
   const pd = paid_on ? String(paid_on) : today;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(pd) || isNaN(new Date(`${pd}T00:00:00+09:00`))) return [400, { error: '결제일을 다시 골라 주세요' }];
   if (pd > today) return [400, { error: '결제일은 오늘 이후로 할 수 없어요' }];
   if (pd < addDaysYMD(today, -366)) return [400, { error: '결제일은 1년 안으로 골라 주세요' }];
   const paidAt = pd === today ? new Date().toISOString() : new Date(`${pd}T12:00:00+09:00`).toISOString();
-  // 4) 회원 (새 회원이면 만든다)
+  // 3) 회원 (새 회원이면 만든다)
   let mid = member_id, created = false;
   if (!mid) {
     const name = String((new_member || {}).name || '').trim().slice(0, 30);
@@ -1956,7 +1977,7 @@ async function register({ inquiry_id, member_id, new_member, product_id, custom,
     if (!phone) return [400, { error: '전화번호를 다시 확인해주세요 (010으로 시작하는 11자리)' }];
     const dup = await supabase.from('crm_members').select('id,name').eq('phone', phone).limit(3);
     if (dup.error) throw dup.error;
-    for (const d of dup.data) { const again = await recentSame(d.id, prod.name, s, amt); if (again) return again; } // 방금 저장된 걸 다시 보낸 경우
+    for (const d of dup.data) { const again = await recentSame(d.id, main.prod.name, main.s, main.amt); if (again) return again; } // 방금 저장된 걸 다시 보낸 경우
     if (dup.data.length) return [409, { error: `이미 있는 번호예요 (${dup.data.map((x) => x.name).join(', ')}). 기존 회원을 골라주세요`, existing: dup.data }];
     const g = GENDER[(new_member || {}).gender] || null;
     const bd = parseBirth((new_member || {}).birth);
@@ -1968,49 +1989,61 @@ async function register({ inquiry_id, member_id, new_member, product_id, custom,
     const ex = await supabase.from('crm_members').select('id').eq('id', mid).maybeSingle();
     if (ex.error) throw ex.error;
     if (!ex.data) return [404, { error: '회원을 찾을 수 없어요' }];
-    const again = await recentSame(mid, prod.name, s, amt); if (again) return again; // 두 번 눌렀거나 다시 보낸 경우
+    const again = await recentSame(mid, main.prod.name, main.s, main.amt); if (again) return again; // 두 번 눌렀거나 다시 보낸 경우
   }
-  // 신규·재등록: 직원이 고르지 않으면 regKind 기준 (예전에 등록했으면 재등록, PT는 처음 PT면 신규·체험 PT 제외)
-  let k = ['신규', '재등록'].includes(kind) ? kind : null;
-  if (!k) k = created ? '신규' : await regKind(mid, prod.name, prod.category, amt, null);
-  // 5) 이용권 → 결제 → 락커 (중간에 실패하면 만든 것을 지운다)
   const undo = [];
   try {
-    const pass = await supabase.from('crm_passes').insert({
-      member_id: mid, product_id: prod.id, product_name: prod.name,
-      category: prod.category === 'GX 무제한' ? 'GX' : prod.category,
-      status: s > today ? '예정' : '사용 중', starts_on: s, ends_on: e,
-      total_count: cnt || null, remaining_count: cnt || null, trainer: isPT && trainer ? String(trainer).slice(0, 20) : null,
-      price_paid: amt, registered_on: pd,
-    }).select('id').single();
-    if (pass.error) throw pass.error;
-    undo.push(() => supabase.from('crm_passes').delete().eq('id', pass.data.id));
+    // 신규·재등록: 직원이 고르지 않으면 regKind 기준 (예전에 등록했으면 재등록, PT는 처음 PT면 신규·체험 PT 제외).
+    // 여러 상품을 같이 등록하면 락커·운동복 같은 부가 상품은 '추가'로 적어 신규·재등록 건수가 두 번 세어지지 않게 한다. 이용권을 만들기 전에 모두 정해 둔다.
+    const picked = ['신규', '재등록'].includes(kind) ? kind : null;
+    for (const it of items) {
+      if (multi && isAddonName(it.prod.name, it.prod.category)) it.k = '추가';
+      else it.k = picked || (created ? '신규' : await regKind(mid, it.prod.name, it.prod.category, it.amt, null));
+    }
+    // 4) 상품마다 이용권 → 결제 → 락커 (중간에 실패하면 만든 것을 모두 지운다)
     const note = method_note ? String(method_note).trim().slice(0, 100) : null;
-    const pay = await supabase.from('crm_payments').insert({
-      member_id: mid, pass_id: pass.data.id, list_price: prod.list_price, amount: amt,
-      discount_reason: discount_reason ? String(discount_reason).slice(0, 100) : null,
-      method: m0, method_split: sp, method_note: note, kind: k, staff_name: st, paid_at: paidAt,
-    }).select('id').single();
-    if (pay.error) throw pay.error;
-    undo.push(() => supabase.from('crm_payments').delete().eq('id', pay.data.id));
-    if (isLocker && lockNo != null) {
-      const la = await supabase.from('crm_locker_assignments').insert({ locker_no: lockNo, member_id: mid, status: s > today ? '예정' : '사용 중', starts_on: s, ends_on: e, price_paid: amt, billing: '기간 결제' });
-      if (la.error) throw la.error;
+    for (const it of items) {
+      const { prod, s, e, cnt } = it;
+      const pass = await supabase.from('crm_passes').insert({
+        member_id: mid, product_id: prod.id, product_name: prod.name,
+        category: prod.category === 'GX 무제한' ? 'GX' : prod.category,
+        status: s > today ? '예정' : '사용 중', starts_on: s, ends_on: e,
+        total_count: cnt || null, remaining_count: cnt || null, trainer: it.trainer,
+        price_paid: it.amt, registered_on: pd,
+      }).select('id').single();
+      if (pass.error) throw pass.error;
+      it.pass_id = pass.data.id;
+      undo.push(() => supabase.from('crm_passes').delete().eq('id', pass.data.id));
+      const pay = await supabase.from('crm_payments').insert({
+        member_id: mid, pass_id: pass.data.id, list_price: prod.list_price, amount: it.amt,
+        discount_reason: it.reason, method: it.m0, method_split: it.sp, method_note: note, kind: it.k, staff_name: st, paid_at: paidAt,
+      }).select('id').single();
+      if (pay.error) throw pay.error;
+      it.payment_id = pay.data.id;
+      undo.push(() => supabase.from('crm_payments').delete().eq('id', pay.data.id));
+      if (it.isLocker && it.lockNo != null) {
+        const la = await supabase.from('crm_locker_assignments').insert({ locker_no: it.lockNo, member_id: mid, status: s > today ? '예정' : '사용 중', starts_on: s, ends_on: e, price_paid: it.amt, billing: '기간 결제' }).select('id').single();
+        if (la.error) throw la.error;
+        undo.push(() => supabase.from('crm_locker_assignments').delete().eq('id', la.data.id));
+      }
     }
     // 회원 정보 맞추기
     const cur = await supabase.from('crm_members').select('lifetime_paid,trainer').eq('id', mid).single();
     if (cur.error) throw cur.error;
-    const mp = { lifetime_paid: (Number(cur.data.lifetime_paid) || 0) + amt, updated_at: new Date().toISOString() };
-    if (isPT && trainer && !cur.data.trainer) mp.trainer = String(trainer).slice(0, 20);
+    const mp = { lifetime_paid: (Number(cur.data.lifetime_paid) || 0) + total, updated_at: new Date().toISOString() };
+    const ptTr = (items.find((x) => x.isPT && x.trainer) || {}).trainer;
+    if (ptTr && !cur.data.trainer) mp.trainer = ptTr;
     const up = await supabase.from('crm_members').update(mp).eq('id', mid);
     if (up.error) throw up.error;
+    // 여기부터는 실패해도 등록을 되돌리지 않는다 (부가 정보)
+    for (const it of items) if (it.code) { try { await supabase.from('crm_lockers').update({ lock_code: it.code, lock_code_at: new Date().toISOString(), lock_code_by: st }).eq('number', it.lockNo); } catch (e2) { console.error('register lock_code', e2.message); } }
     await syncMemberEnd(mid);
     try { const ph = await supabase.from('crm_members').select('phone').eq('id', mid).single(); await linkInquiries(mid, ph.data && ph.data.phone, inquiry_id); } catch (e) { console.error('linkInquiries', e.message); }
-    const how = sp ? Object.entries(sp).map(([a, b]) => `${a} ${b.toLocaleString()}원`).join(' + ') : m0 || '';
-    await supabase.from('crm_events').insert({ member_id: mid, kind: '등록', body: `${k} · ${prod.name} · ${amt.toLocaleString()}원${how ? ` (${how})` : ''}${note ? ` · ${note}` : ''}${lockNo != null && isLocker ? ` · ${lockNo}번 락커` : ''} · ${s}${e ? ` ~ ${e}` : ''}${pd !== today ? ` · 결제일 ${+pd.slice(5, 7)}.${+pd.slice(8)}` : ''}`.slice(0, 500), staff_name: st });
+    const howOf = (it) => (it.sp ? Object.entries(it.sp).map(([a, b]) => `${a} ${b.toLocaleString()}원`).join(' + ') : it.m0 || '');
+    await supabase.from('crm_events').insert(items.map((it) => ({ member_id: mid, kind: '등록', body: `${it.k} · ${it.prod.name} · ${it.amt.toLocaleString()}원${howOf(it) ? ` (${howOf(it)})` : ''}${note ? ` · ${note}` : ''}${it.lockNo != null && it.isLocker ? ` · ${it.lockNo}번 락커` : ''} · ${it.s}${it.e ? ` ~ ${it.e}` : ''}${pd !== today ? ` · 결제일 ${+pd.slice(5, 7)}.${+pd.slice(8)}` : ''}${multi ? ` · 함께 등록 ${items.length}건` : ''}`.slice(0, 500), staff_name: st })));
     clearCache();
     const [code, body] = await member({ id: mid });
-    return [code, { ...body, registered: { pass_id: pass.data.id, payment_id: pay.data.id, created } }];
+    return [code, { ...body, registered: { pass_id: main.pass_id, payment_id: main.payment_id, created, total, items: items.map((it) => ({ pass_id: it.pass_id, payment_id: it.payment_id, name: it.prod.name, amount: it.amt, kind: it.k, locker_no: it.lockNo })) } }];
   } catch (err) {
     for (const f of undo.reverse()) { try { await f(); } catch (e2) {} }
     if (created) { try { await supabase.from('crm_members').delete().eq('id', mid); } catch (e2) {} }
