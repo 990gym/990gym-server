@@ -159,6 +159,18 @@ async function updateSubscriber({ id, fields }) {
     if (!DATE_RE.test(d) || Number.isNaN(Date.parse(d))) return [400, { error: '날짜 형식 오류' }];
     patch.next_billing_date = d;
   }
+  // 운동시작일: 결제는 가입 즉시 받되 결제 주기를 실제로 운동을 시작한 날에 맞춘다.
+  // 비우면(null) 가입일 기준으로 돌아간다. 다음 결제일은 관리자 화면에서 같이 보내 준다.
+  if ('start_date' in fields) {
+    const raw = fields.start_date;
+    if (raw == null || raw === '') {
+      patch.start_date = null;
+    } else {
+      const d = String(raw);
+      if (!DATE_RE.test(d) || Number.isNaN(Date.parse(d))) return [400, { error: '날짜 형식 오류' }];
+      patch.start_date = d;
+    }
+  }
   if (fields.consent_msg_sent) {
     patch.consent_msg_sent_at = new Date().toISOString();
   }
