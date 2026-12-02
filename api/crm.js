@@ -2736,6 +2736,17 @@ async function members({ q = '', stage = '', limit = 60, offset = 0, sort = '', 
     return asc ? c : -c;
   });
   if (big) out = out.slice(offset, offset + Math.min(limit, 100));
+  // 목록 사진: 이번에 보내는 회원들만 서명 주소를 받는다 (주소는 40분 기억). 실패해도 목록은 그대로
+  try {
+    if (out.length) {
+      const { data: ph } = await supabase.from('crm_members').select('id,photo_path').in('id', out.map((m) => m.id)).not('photo_path', 'is', null);
+      if (ph && ph.length) {
+        const urls = await photoUrls(ph.map((r) => r.photo_path)), pm = {};
+        ph.forEach((r) => { if (urls[r.photo_path]) pm[r.id] = urls[r.photo_path]; });
+        out = out.map((m) => (pm[m.id] ? { ...m, photo_url: pm[m.id] } : m));
+      }
+    }
+  } catch (e) { console.error('members photos', e.message); }
   return [200, { members: out, total: big ? rows.length : count, counts, sort: key, dir: asc ? 'asc' : 'desc' }];
 }
 
