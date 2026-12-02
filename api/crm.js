@@ -2924,6 +2924,25 @@ async function eventDelete({ id, member_id, staff }) {
   clearCache();
   return member({ id: member_id });
 }
+// 이력 글 고치기: 직원이 적은 글(메모·연락·할 일)만. 등록·결제·환불·홀딩처럼 돈·기간 기록은 못 고친다
+const EVENT_EDITABLE = ['메모', '연락', '할 일'];
+async function eventEdit({ id, member_id, body, staff }) {
+  const eid = Number(id), text = String(body ?? '').replace(/\r\n/g, '\n').trim().slice(0, 500);
+  if (!member_id || !Number.isInteger(eid) || eid <= 0) return [400, { error: '필수 정보 누락' }];
+  if (!text) return [400, { error: '내용을 적어 주세요. 없애려면 지우기를 눌러 주세요' }];
+  const { data: ev, error } = await supabase.from('crm_events').select('id,member_id,kind,body').eq('id', eid).maybeSingle();
+  if (error) throw error;
+  if (!ev || ev.member_id !== member_id) return [404, { error: '이미 지워졌거나 없는 이력이에요' }];
+  if (!EVENT_EDITABLE.includes(ev.kind)) return [400, { error: `'${ev.kind}' 이력은 여기서 고칠 수 없어요` }];
+  if (text !== ev.body) {
+    // 글만 바꾸고 날짜(at)·적은 사람은 그대로. 누가 언제 고쳤는지는 따로 남긴다 (화면에는 날짜에 마우스를 올릴 때만 보임)
+    const up = await supabase.from('crm_events').update({ body: text, edited_at: new Date().toISOString(), edited_by: String(staff || '').trim().slice(0, 40) || null }).eq('id', eid).eq('member_id', member_id);
+    if (up.error) throw up.error;
+    console.log('eventEdit', eid, ev.kind, staff || '');
+    clearCache();
+  }
+  return member({ id: member_id });
+}
 // 회원 메모(특이사항) 고치기. 빈칸으로 저장하면 메모를 지운다
 async function memberMemo({ id, memo, staff }) {
   if (!id) return [400, { error: '필수 정보 누락' }];
@@ -3000,7 +3019,7 @@ async function member({ id }) {
     supabase.from('crm_payments').select('id,amount,list_price,discount_reason,kind,method,method_split,method_note,staff_name,paid_at,pass_id,item,sales_excluded').eq('member_id', id).order('paid_at', { ascending: true }),
     supabase.from('crm_locker_assignments').select('locker_no,status,starts_on,ends_on,price_paid,billing').eq('member_id', id).order('starts_on', { ascending: true }),
     supabase.from('crm_inquiries').select('inquired_at,raw_note,result').eq('member_id', id).order('inquired_at', { ascending: true }),
-    supabase.from('crm_events').select('id,kind,body,staff_name,at').eq('member_id', id).order('at', { ascending: false }).limit(30),
+    supabase.from('crm_events').select('id,kind,body,staff_name,at,edited_at,edited_by').eq('member_id', id).order('at', { ascending: false }).limit(30),
     supabase.from('crm_attendance').select('checked_at').eq('member_id', id).gte('checked_at', new Date(Date.now() - 56 * DAY).toISOString()),
     subsMap(),
     supabase.from('crm_tasks').select('task_key,kind,done_at,done_by,result,method,next_on').eq('member_id', id).neq('kind', 'snooze').order('done_at', { ascending: false }).limit(1),
@@ -3502,14 +3521,14 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { rev, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { rev, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 // ---------- 다른 기기에도 바로 보이게: '마지막으로 바뀐 시각' ----------
 // 회원·이용권·출석·락커·할 일처럼 화면에 보이는 것이 바뀌는 요청이 끝나면 바뀐 시각을 DB에 한 줄 남긴다.
 // 열려 있는 CRM 화면은 10초마다 이 시각만 가볍게 묻고(rev), 달라졌으면 보고 있던 화면을 조용히 다시 불러온다.
 // 서버 여러 대가 저마다 잠깐 기억해 둔 목록도, 더 새로운 시각을 보는 순간 비운다.
-const CHANGES = new Set(['contactUpdate', 'holdStart', 'holdEnd', 'passExtend', 'memberInfo', 'passRefund', 'crewPay', 'lockerReclaim', 'lockerPlace', 'lockerCode', 'lockerMove', 'memberMemo', 'attendAdd', 'attendRemove', 'eventDelete',
+const CHANGES = new Set(['contactUpdate', 'holdStart', 'holdEnd', 'passExtend', 'memberInfo', 'passRefund', 'crewPay', 'lockerReclaim', 'lockerPlace', 'lockerCode', 'lockerMove', 'memberMemo', 'attendAdd', 'attendRemove', 'eventDelete', 'eventEdit',
   'kioskRegister', 'checkin', 'photoUpload', 'staffPunch', 'staffAttendanceSave', 'taskDone', 'taskUndo', 'subLink', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'ptSession', 'ptAssign', 'ptSetLeft', 'passUpdate', 'paymentMethod', 'taskSnooze', 'register', 'registerUndo', 'subLocker']);
 let REV_SEEN = 0;
 function seeRev(t) { t = Number(t) || 0; if (t > REV_SEEN && t < Date.now() + 60000) { REV_SEEN = t; clearCache(); } }
