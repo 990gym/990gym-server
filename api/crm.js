@@ -216,6 +216,30 @@ async function paymentsWithGroup(fromISO, known, toISO, pre) {
   return pays.map((p) => { const ps = pm[p.pass_id] || {}; return { ...p, day: kstDate(p.paid_at), group: salesGroup(ps.product_name || p.item, ps.category) }; }); // 이용권 없는 결제(매출장에서 넣은 것)는 항목 이름으로 나눈다
 }
 
+// ---------- 복귀 ----------
+// 복귀한 날: 이용권이 끊긴 지 2주(복귀 안내 기간)를 넘겨서 다시 등록했으면 그 등록일. 끊김 없이 이어서 재등록한 분은 없음(null).
+// 락커·운동복은 빼고 본다. PT는 만료가 없으므로 등록 뒤 반년은 다니는 중으로 친다. 매출 구분(신규/재등록)과는 상관없다.
+function backOnMap(passLists, today) {
+  const chain = {}, out = {};
+  passLists.forEach((d) => (d || []).forEach((p) => {
+    if (!p.registered_on || p.registered_on > today || ['무효', '환불'].includes(p.status) || isAddon(p)) return;
+    const pt = salesGroup(p.product_name, p.category) === 'PT', half = addDaysYMD(p.registered_on, 180);
+    (chain[p.member_id] = chain[p.member_id] || []).push([p.registered_on, pt ? (p.ends_on && p.ends_on > half ? p.ends_on : half) : (p.ends_on || p.registered_on)]);
+  }));
+  Object.entries(chain).forEach(([id, l]) => {
+    l.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+    let end = l[0][1];
+    for (let i = 1; i < l.length; i++) { if (daysBetween(end, l[i][0]) > 14) out[id] = l[i][0]; if (l[i][1] > end) end = l[i][1]; }
+  });
+  return out;
+}
+// 복귀하고 2주 동안은 예전 출석 기록 때문에 '미출석'으로 보이지 않게 한다 (새로 온 회원과 같은 규칙). 대신 복귀 안부 할 일이 챙긴다.
+function withBack(m, back, today) {
+  if (!back) return m;
+  const s = daysBetween(back, today);
+  return { ...m, back_on: back, ...(s >= 0 && s < 14 && m.stage === '미출석' ? { stage: '정착' } : {}) };
+}
+
 // ---------- 오늘 할 일 ----------
 // 할 일은 매일 회원 상태로 새로 만든다. key 에 기준 날짜가 들어가서, 재등록·출석하면 그 할 일은 저절로 사라진다.
 function buildTasks(all, today, inGym, passByMember) {
@@ -232,6 +256,10 @@ function buildTasks(all, today, inGym, passByMember) {
       out.push({ ...base, key: `exp:${m.id}:${m.ends_on}`, kind: '재등록', stage: '만료 예정', tag: cancel ? `해지 신청 · D-${d}` : d === 0 ? '오늘 만료' : `D-${d}`,
         title: cancel ? (d === 0 ? '구독이 오늘 끝나요 (해지 신청)' : `구독이 ${d}일 뒤 끝나요 (해지 신청)`) : d === 0 ? '회원권이 오늘 끝나요' : `회원권이 ${d}일 뒤 끝나요`, sub: [cancel ? '월구독' : prod(m), lastTxt(m)],
         action: cancel ? '쉬어가기 안내' : d <= 7 ? '재등록 직접 안내' : '재등록 안내 문자', group: d <= 3 ? '지금 바로' : d <= 7 ? '오늘 안에' : '이번 주 안에' });
+    } else if (m.back_on && !m.holding && m.stage !== '만료·이탈' && daysBetween(m.back_on, today) >= 0 && daysBetween(m.back_on, today) <= 13) {
+      const s = daysBetween(m.back_on, today), came = !!m.last_attended_on && m.last_attended_on >= m.back_on;
+      if (s >= 3 && (!came || m.days_absent >= 5)) out.push({ ...base, key: `back:${m.id}:${m.back_on}`, kind: '신규', stage: m.stage, tag: '복귀',
+        title: came ? `복귀 ${s}일째인데 ${m.days_absent}일째 안 오세요` : `복귀 ${s}일째, 아직 안 오셨어요`, sub: [prod(m), came ? lastTxt(m) : '복귀 후 방문 없음'], action: came ? '안부 문자' : '방문 날짜 잡기', group: '오늘 안에' });
     } else if (m.stage === '미출석' && !m.holding) {
       const a = m.days_absent;
       const subOn = m.sub === '구독 중'; // 월구독은 언제든 해지할 수 있어서 2주 미출석을 더 급하게 본다
@@ -277,8 +305,8 @@ async function dashboardRaw() {
     ]).then(([a, b]) => a.concat(b)),
     // 최근 200일 안에 끝나거나 아직 안 끝난 이용권만 (6개월 추이·이용권 구성에 충분)
     Promise.all([
-      selectAll(() => supabase.from('crm_passes').select('id,member_id,category,product_name,status,starts_on,ends_on,remaining_count,total_count').gte('ends_on', new Date(Date.parse(today) - 200 * DAY).toISOString().slice(0, 10))),
-      selectAll(() => supabase.from('crm_passes').select('id,member_id,category,product_name,status,starts_on,ends_on,remaining_count,total_count').is('ends_on', null)),
+      selectAll(() => supabase.from('crm_passes').select('id,member_id,category,product_name,status,starts_on,ends_on,remaining_count,total_count,registered_on').gte('ends_on', new Date(Date.parse(today) - 200 * DAY).toISOString().slice(0, 10))),
+      selectAll(() => supabase.from('crm_passes').select('id,member_id,category,product_name,status,starts_on,ends_on,remaining_count,total_count,registered_on').is('ends_on', null)),
     ]).then(([a, b]) => a.concat(b)),
     paymentsRaw(monthStartISO),
     supabase.from('crm_lockers').select('number'),
@@ -297,7 +325,12 @@ async function dashboardRaw() {
   for (const r of [lockers, inq, totalCount, snap, staff]) if (r.error) throw r.error;
   const pays = await paymentsWithGroup(monthStartISO, Object.fromEntries(allPasses.map((p) => [p.id, p])), undefined, paysPre);
 
-  const all = markTrial(members.map((m) => decorate(m, today, subs)), trialSet);
+  // 복귀 판단: 대시보드는 최근 이용권만 읽으므로, 최근 2주 안에 등록한 분들만 옛 이용권까지 따로 읽어서 끊겼다 온 건지 본다 (보통 수십 명, DB 한 번)
+  const backIds = [...new Set(allPasses.filter((p) => p.registered_on && p.registered_on >= addDaysYMD(today, -14) && p.registered_on <= today).map((p) => p.member_id))];
+  const backRows = [];
+  for (let i = 0; i < backIds.length; i += 150) { const r = await supabase.from('crm_passes').select('member_id,product_name,category,ends_on,registered_on,status').in('member_id', backIds.slice(i, i + 150)).neq('status', '무효').limit(5000); if (r.error) throw r.error; backRows.push(r.data); }
+  const backMap = backOnMap(backRows, today);
+  const all = markTrial(members.map((m) => decorate(m, today, subs)), trialSet).map((m) => withBack(m, backMap[m.id], today));
   const active = all.filter((m) => m.stage !== '만료·이탈');
   const stages = { '체험': 0, '신규': 0, '정착': 0, '미출석': 0, '만료 예정': 0 };
   active.forEach((m) => { stages[m.stage] = (stages[m.stage] || 0) + 1; });
@@ -441,9 +474,9 @@ async function dashboardRaw() {
 }
 
 // ---------- 할 일 완료 ----------
-const TASK_KEY = /^(exp|pay|abs14|abs30|abs90|nov|new|lapse|inq|lockx|locke|rv):[0-9a-f-]{36}:[0-9-]{0,10}$/;
+const TASK_KEY = /^(exp|pay|abs14|abs30|abs90|nov|new|back|lapse|inq|lockx|locke|rv):[0-9a-f-]{36}:[0-9-]{0,10}$/;
 const TASK_RESULTS = ['연락 완료', '문자 보냄', '직접 만남', '재등록 의사 있음', '거절', '안 받음'];
-const TASK_LABEL = { exp: '재등록 안내', pay: '결제 실패 안내', abs14: '미출석 안부', abs30: '1달 미출석 연락', abs90: '3달 미출석 연락', nov: '첫 방문 연락', new: '신규 안부', lapse: '복귀 안내', inq: '리턴 연락', lockx: '락커 정리', locke: '락커 연장 안내', rv: '방문 약속 연락' };
+const TASK_LABEL = { exp: '재등록 안내', pay: '결제 실패 안내', abs14: '미출석 안부', abs30: '1달 미출석 연락', abs90: '3달 미출석 연락', nov: '첫 방문 연락', new: '신규 안부', back: '복귀 안부', lapse: '복귀 안내', inq: '리턴 연락', lockx: '락커 정리', locke: '락커 연장 안내', rv: '방문 약속 연락' };
 async function taskSnooze({ key, staff, days = 1 }) {
   if (!TASK_KEY.test(String(key || ''))) return [400, { error: '할 일 정보가 맞지 않아요' }];
   const name = String(staff || '').trim();
@@ -1082,6 +1115,7 @@ const SMS_DEFAULT = [
   { key: 'new', title: '신규 · 첫 방문 전', body: '{이름}님, 990짐이에요. 등록하시고 아직 못 뵌 것 같아요. 첫 방문 때 기구 사용법부터 같이 봐 드릴게요. 편한 날 알려 주세요.' },
   { key: 'lapse', title: '만료 후 복귀', body: '{이름}님, 990짐이에요. 그동안 함께해 주셔서 감사했어요. 다시 운동 생각나실 때 편하게 연락 주세요.' },
   { key: 'inq', title: '문의 리턴', body: '{이름}님, 990짐이에요. 지난번 문의 주셔서 감사해요. 궁금한 점 있으시면 편하게 물어봐 주세요.' },
+  { key: 'back', title: '복귀 · 다시 오신 분', body: '{이름}님, 990짐이에요. 다시 등록해 주셔서 감사해요. 아직 못 뵌 것 같아 연락드려요. 편한 날 오시면 반갑게 인사드릴게요.' },
   { key: 'lock_soon', title: '락커 만료 예정', body: '{이름}님, 990짐이에요. 락커 이용 기간이 곧 끝나요. 계속 쓰시려면 인포에서 연장 도와드릴게요.' },
   { key: 'lock', title: '락커 기간 만료', body: '{이름}님, 990짐이에요. 락커 이용 기간이 끝났어요. 연장하시거나 짐을 비워 주시면 감사하겠어요.' },
 ];
@@ -1098,7 +1132,7 @@ async function smsTemplatesSave({ templates }) {
   if (error) throw error;
   return smsTemplates();
 }
-const smsKeyOf = (key, tag) => { const k = String(key).split(':')[0]; return k === 'exp' ? (/해지/.test(tag || '') ? 'cancel' : 'exp') : k === 'pay' ? 'pay' : /^abs/.test(k) ? 'abs' : k === 'nov' || k === 'new' ? 'new' : k === 'lapse' ? 'lapse' : k === 'inq' ? 'inq' : k === 'locke' ? 'lock_soon' : /^lock/.test(k) ? 'lock' : 'rv_low'; };
+const smsKeyOf = (key, tag) => { const k = String(key).split(':')[0]; return k === 'exp' ? (/해지/.test(tag || '') ? 'cancel' : 'exp') : k === 'pay' ? 'pay' : /^abs/.test(k) ? 'abs' : k === 'nov' || k === 'new' ? 'new' : k === 'back' ? 'back' : k === 'lapse' ? 'lapse' : k === 'inq' ? 'inq' : k === 'locke' ? 'lock_soon' : /^lock/.test(k) ? 'lock' : 'rv_low'; };
 
 // ---------- 오늘: 할 일은 한 줄 (제1원리) ----------
 // 원자 5개(고객·이용권·방문·결제·연락)에서 나온 '지금 해야 할 연락'만 남긴다.
@@ -1131,7 +1165,7 @@ async function todayQueue() {
   });
   (d.tasks || []).forEach((t) => {
     if (t.snoozed) return;
-    if (t.member_id && rv.has(t.member_id) && /^(exp|abs14|abs30|abs90|nov|new):/.test(t.key)) return; // 재등록 줄에서 이미 챙김
+    if (t.member_id && rv.has(t.member_id) && /^(exp|abs14|abs30|abs90|nov|new|back):/.test(t.key)) return; // 재등록 줄에서 이미 챙김
     items.push({ key: t.key, kind: t.kind, member_id: t.member_id, inquiry_id: t.inquiry_id || null, name: t.name, phone: t.phone, in_gym: t.in_gym,
       verb: t.in_gym ? 'meet' : /문자/.test(t.action) ? 'text' : 'call',
       sms: smsKeyOf(t.key, t.tag), tag: t.tag, why: [t.title, ...(t.sub || []).slice(0, 1)].join(' · '), action: t.action, stake: null, due: t.in_gym ? 'now' : DUE_OF[t.group] || 'week',
@@ -2527,8 +2561,9 @@ function listExtras(rows, today, ps0, at, ptPays) {
   }); });
   at.forEach((d) => uniqDays(d).forEach((a) => { visits[a.member_id] = (visits[a.member_id] || 0) + 1; }));
   ptPays.forEach((d) => d.forEach((p) => { if (!ptName[p.member_id]) ptName[p.member_id] = 'PT'; }));
+  const backOn = backOnMap(ps0, today);
   const subName = (m) => (m.sub_plan && (m.sub === '구독 중' || m.sub === '쉬어가기' || (m.sub_end && m.sub_end >= today)) ? `${m.sub_plan} 구독권` : null);
-  return rows.map((m) => ({ ...m, pass_name: subName(m) || (passName[m.id] ? passName[m.id].product_name : null), pt_name: ptName[m.id] || (hasPtTag(m) ? 'PT' : null), month_visits: visits[m.id] || 0, registered_on: [regOn[m.id], m.first_started_on].filter(Boolean).sort()[0] || null }));
+  return rows.map((m) => ({ ...m, pass_name: subName(m) || (passName[m.id] ? passName[m.id].product_name : null), pt_name: ptName[m.id] || (hasPtTag(m) ? 'PT' : null), month_visits: visits[m.id] || 0, registered_on: [regOn[m.id], m.first_started_on].filter(Boolean).sort()[0] || null, back_on: null })).map((m) => withBack(m, backOn[m.id], today));
 }
 async function members({ q = '', stage = '', limit = 60, offset = 0, sort = '', dir = '' }) {
   const today = todayKST();
@@ -2595,7 +2630,7 @@ async function members({ q = '', stage = '', limit = 60, offset = 0, sort = '', 
   }
   let out = rows.slice();
   const STAGE_ORDER = ['체험', '신규', '정착', '미출석', '만료 예정', '만료·이탈'];
-  const val = (m) => key === 'reg' ? m.registered_on : key === 'name' ? m.name : key === 'status' ? (m.holding ? 9 : STAGE_ORDER.indexOf(m.stage)) : key === 'pass' ? (m.pass_name || m.usage_tag || '') : key === 'left' ? (m.sub === '구독 중' || m.sub === '쉬어가기' ? 9999 : m.days_left) : key === 'visits' ? m.month_visits : m.days_absent;
+  const val = (m) => key === 'reg' ? (m.back_on || m.registered_on) : key === 'name' ? m.name : key === 'status' ? (m.holding ? 9 : STAGE_ORDER.indexOf(m.stage)) : key === 'pass' ? (m.pass_name || m.usage_tag || '') : key === 'left' ? (m.sub === '구독 중' || m.sub === '쉬어가기' ? 9999 : m.days_left) : key === 'visits' ? m.month_visits : m.days_absent;
   out.sort((a, b) => {
     const x = val(a), y = val(b);
     if (x == null || x === '') return y == null || y === '' ? 0 : 1;
@@ -2978,7 +3013,7 @@ async function member({ id }) {
   // 체험 여부는 이 회원 이용권만 보고 판단 (전체 이용권을 다시 안 읽는다)
   const livePs = (passes.data || []).filter((p) => ['사용 중', '예정', '홀딩'].includes(p.status));
   const trialSet = new Set(livePs.length && livePs.every((p) => /체험|^PT ?3회$/.test(p.product_name || '')) ? [id] : []);
-  const dm = markTrial([decorate(safe, today, S)], trialSet)[0];
+  const dm = withBack(markTrial([decorate(safe, today, S)], trialSet)[0], backOnMap([(passes.data || []).map((p) => ({ ...p, member_id: id }))], today)[id], today);
   const lc = (lastC.data || [])[0] || null, visitDays = [...new Set(att.data.map((a) => kstDate(a.checked_at)))];
   // 지금 쓰는 락커의 비밀번호 (락커 판과 같은 값). 회원 화면에서 번호와 같이 보여 준다
   const myLk = lockers.data.filter((l) => ['사용 중', '예정', '홀딩'].includes(l.status || '사용 중')).map((l) => l.locker_no);
