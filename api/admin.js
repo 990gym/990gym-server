@@ -135,7 +135,7 @@ async function changePassword({ current, next }) {
 }
 
 // 고칠 수 있는 칸만 받는다
-async function updateSubscriber({ id, fields }) {
+async function updateSubscriber({ id, fields, reason }) {
   if (!id || !fields || typeof fields !== 'object') return [400, { error: '필수 정보 누락' }];
   const sub = await getSub(id);
   if (!sub) return [404, { error: '회원 없음' }];
@@ -181,7 +181,35 @@ async function updateSubscriber({ id, fields }) {
 
   const { error } = await supabase.from('subscribers').update(patch).eq('id', id);
   if (error) throw error;
+  await logDateChange(id, sub, patch, reason);
   return [200, { success: true, subscriber: hide({ ...sub, ...patch }) }];
+}
+
+// 날짜를 왜 옮겼는지 이력에 남긴다.
+// 매달 자동결제가 미는 next_billing_date 는 billing-charge 쪽이라 여기 안 걸린다 (이력이 매달 쌓이지 않음).
+const ymdOf = (v) => (v ? String(v).slice(0, 10) : null);
+
+async function logDateChange(id, sub, patch, reason) {
+  const startChanged = 'start_date' in patch && ymdOf(patch.start_date) !== ymdOf(sub.start_date);
+  const billChanged = 'next_billing_date' in patch && ymdOf(patch.next_billing_date) !== ymdOf(sub.next_billing_date);
+  if (!startChanged && !billChanged) return;
+
+  const was = ymdOf(sub.next_billing_date) || '없음';
+  const row = { subscriber_id: String(id), plan: sub.plan, source: 'admin' };
+  if (startChanged) {
+    row.event_type = 'start_date';
+    row.reason = patch.start_date ? ('운동시작일 ' + ymdOf(patch.start_date)) : '운동시작일 지움';
+    if (billChanged) row.note = '다음 결제일 ' + was + ' → ' + ymdOf(patch.next_billing_date);
+  } else {
+    row.event_type = 'billing_change';
+    row.reason = String(reason || '').trim().slice(0, 200) || '사유 미입력';
+    row.note = was + ' → ' + ymdOf(patch.next_billing_date);
+  }
+  // 이력 기록이 실패해도 본 작업은 이미 끝났으니 조용히 넘어간다
+  try {
+    const { error: logErr } = await supabase.from('subscription_events').insert(row);
+    if (logErr) console.error('logDateChange', logErr);
+  } catch (e) { console.error('logDateChange', e); }
 }
 
 // 쉬어가기: 다음 결제를 미루고 그동안 결제 없이 쉰다. 재시작일에 자동결제로 다시 시작(billing-charge.js).
@@ -216,6 +244,15 @@ async function pauseSubscriber({ id, resumeDate }) {
   }
   const { error } = await supabase.from('subscribers').update(patch).eq('id', id);
   if (error) throw error;
+  // 쉬어가기 시작은 상태 변화 트리거가 남긴다. 쉬는 중에 재시작일만 바꾼 건 여기서 남긴다.
+  if (sub.status === 'paused' && ymdOf(sub.next_billing_date) !== d) {
+    try {
+      await supabase.from('subscription_events').insert({
+        subscriber_id: String(id), event_type: 'billing_change', plan: sub.plan, source: 'admin',
+        reason: '재시작일 변경', note: (ymdOf(sub.next_billing_date) || '없음') + ' → ' + d,
+      });
+    } catch (e) { console.error('pause log', e); }
+  }
   return [200, { success: true, subscriber: hide({ ...sub, ...patch }) }];
 }
 
