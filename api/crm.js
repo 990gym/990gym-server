@@ -951,7 +951,7 @@ async function attendanceDay({ date }) {
   const chunks = []; for (let i = 0; i < ids.length; i += 150) chunks.push(ids.slice(i, i + 150));
   const monthStart = kstStart(`${d.slice(0, 7)}-01`);
   const [mres, pres, ares, subs, trial] = await Promise.all([
-    Promise.all(chunks.map((c) => supabase.from('crm_members').select(MEMBER_COLS).in('id', c))),
+    Promise.all(chunks.map((c) => supabase.from('crm_members').select(`${MEMBER_COLS},photo_path`).in('id', c))),
     Promise.all(chunks.map((c) => selectAll(() => supabase.from('crm_passes').select('member_id,product_name,category,ends_on,status').in('member_id', c).not('status', 'in', '("무효","환불")')))),
     Promise.all(chunks.map((c) => selectAll(() => supabase.from('crm_attendance').select('member_id,checked_at').in('member_id', c).gte('checked_at', monthStart).lt('checked_at', kstEndEx(d))))),
     subsMap(), trialOnlySet(),
@@ -972,6 +972,9 @@ async function attendanceDay({ date }) {
   });
   const nowMs = Date.now();
   list.forEach((x, i) => { x.no = i + 1; x.in_gym = d === today && nowMs - Date.parse(x.last_at) < 2 * 3600e3; });
+  // 회원 사진 (없으면 null → 화면에서 빈 얼굴 그림)
+  const purl = await photoUrls(list.map((x) => (mem[x.member_id] || {}).photo_path));
+  list.forEach((x) => { const pp = (mem[x.member_id] || {}).photo_path; x.photo_url = pp ? purl[pp] || null : null; });
   const hours = Array(24).fill(0); rows.forEach((r) => hours[kstHour(r.checked_at)]++);
   return [200, { date: d, today, total: rows.length, people: list.length, now: list.filter((x) => x.in_gym).length, hours, list }];
 }
@@ -3179,6 +3182,20 @@ function isKiosk(token) {
   try { const { scope, exp } = JSON.parse(Buffer.from(body, 'base64url').toString()); return scope === 'kiosk' && exp > Date.now(); } catch (e) { return false; }
 }
 
+// 사진 여러 장의 주소를 한 번에 (출석부용). 같은 주소를 40분 동안 다시 써서, 화면이 새로 고쳐져도 브라우저가 사진을 다시 받지 않게 한다.
+const PHOTO_URLS = new Map();
+async function photoUrls(paths) {
+  const now = Date.now(), out = {}, need = [];
+  [...new Set((paths || []).filter(Boolean))].forEach((p) => { const c = PHOTO_URLS.get(p); if (c && c.until > now) out[p] = c.url; else need.push(p); });
+  if (need.length) {
+    try {
+      const { data, error } = await supabase.storage.from(PHOTO_BUCKET).createSignedUrls(need, 60 * 60);
+      if (error) console.error('photoUrls', error.message);
+      else (data || []).forEach((d) => { if (d && d.path && d.signedUrl && !d.error) { out[d.path] = d.signedUrl; PHOTO_URLS.set(d.path, { url: d.signedUrl, until: now + 40 * 60000 }); } });
+    } catch (e) { console.error('photoUrls', e.message); }
+  }
+  return out;
+}
 async function photoUrl(path) {
   if (!path) return null;
   const { data, error } = await supabase.storage.from(PHOTO_BUCKET).createSignedUrl(path, 10 * 60);
@@ -3468,6 +3485,7 @@ async function photoUpload({ id, image }) {
   const path = `${id}.jpg`;
   const up = await supabase.storage.from(PHOTO_BUCKET).upload(path, buf, { contentType: 'image/jpeg', upsert: true });
   if (up.error) throw up.error;
+  PHOTO_URLS.delete(path); // 새로 찍은 사진이 바로 보이게
   const u = await supabase.from('crm_members').update({ photo_path: path, photo_taken_at: new Date().toISOString() }).eq('id', id);
   if (u.error) throw u.error;
   return [200, { success: true, photo_url: await photoUrl(path) }];
