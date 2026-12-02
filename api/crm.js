@@ -2592,9 +2592,17 @@ async function memberAttendance({ id, month }) {
   const ym = /^\d{4}-\d{2}$/.test(String(month || '')) ? month : (last || todayKST()).slice(0, 7);
   const [y, m] = ym.split('-').map(Number);
   const from = new Date(Date.UTC(y, m - 1, 1) - 9 * 3600e3).toISOString(), to = new Date(Date.UTC(y, m, 1) - 9 * 3600e3).toISOString();
-  const { data, error } = await supabase.from('crm_attendance').select('id,checked_at,via').eq('member_id', id).gte('checked_at', from).lt('checked_at', to).order('checked_at', { ascending: false });
-  if (error) throw error;
-  return [200, { month: ym, rows: data.map((r) => ({ id: r.id, at: r.checked_at, via: r.via || null })), total: cnt.count || 0, first, last }];
+  // 최근 6개월(이번 달 포함) 월별 출석 일수: 하루에 여러 번 찍어도 하루로 센다
+  const t0 = todayKST(), [ty, tm] = t0.split('-').map(Number);
+  const six = new Date(Date.UTC(ty, tm - 6, 1) - 9 * 3600e3).toISOString();
+  const [{ data, error }, six6] = await Promise.all([
+    supabase.from('crm_attendance').select('id,checked_at,via').eq('member_id', id).gte('checked_at', from).lt('checked_at', to).order('checked_at', { ascending: false }),
+    supabase.from('crm_attendance').select('checked_at').eq('member_id', id).gte('checked_at', six),
+  ]);
+  if (error || six6.error) throw error || six6.error;
+  const byM = {}; [...new Set(six6.data.map((r) => kstDate(r.checked_at)))].forEach((d) => { byM[d.slice(0, 7)] = (byM[d.slice(0, 7)] || 0) + 1; });
+  const months = []; for (let i = 5; i >= 0; i--) { const d = new Date(Date.UTC(ty, tm - 1 - i, 1)); const k = d.toISOString().slice(0, 7); months.push({ ym: k, n: byM[k] || 0 }); }
+  return [200, { month: ym, rows: data.map((r) => ({ id: r.id, at: r.checked_at, via: r.via || null })), total: cnt.count || 0, first, last, months }];
 }
 // ---------- 홀딩 · 기간 연장 (원자는 그대로: '이용권'의 끝나는 날을 미루는 일) ----------
 // 홀딩 = 쉬는 날수만큼 이용권 끝나는 날을 뒤로 민다. 일찍 풀면 안 쓴 날수만큼 다시 당긴다. PT는 만료가 없어서 대상이 아니다.
@@ -2834,6 +2842,21 @@ async function memberInfo({ id, birth, gender, staff }) {
   if (error) throw error;
   return member({ id });
 }
+// 이력 한 줄 지우기: 잘못 남긴 메모·연락 기록만. 등록·결제·환불·홀딩 같은 기록은 매출·이용권과 어긋나지 않게 여기서 못 지운다
+const EVENT_DELETABLE = ['메모', '연락', '할 일', '입실', '락커'];
+async function eventDelete({ id, member_id, staff }) {
+  const eid = Number(id);
+  if (!member_id || !Number.isInteger(eid) || eid <= 0) return [400, { error: '필수 정보 누락' }];
+  const { data: ev, error } = await supabase.from('crm_events').select('id,member_id,kind').eq('id', eid).maybeSingle();
+  if (error) throw error;
+  if (!ev || ev.member_id !== member_id) return [404, { error: '이미 지워졌거나 없는 이력이에요' }];
+  if (!EVENT_DELETABLE.includes(ev.kind)) return [400, { error: `'${ev.kind}' 이력은 여기서 지울 수 없어요` }];
+  const del = await supabase.from('crm_events').delete().eq('id', eid).eq('member_id', member_id).select('id');
+  if (del.error) throw del.error;
+  console.log('eventDelete', eid, ev.kind, staff || '');
+  clearCache();
+  return member({ id: member_id });
+}
 // 회원 메모(특이사항) 고치기. 빈칸으로 저장하면 메모를 지운다
 async function memberMemo({ id, memo, staff }) {
   if (!id) return [400, { error: '필수 정보 누락' }];
@@ -2910,7 +2933,7 @@ async function member({ id }) {
     supabase.from('crm_payments').select('id,amount,list_price,discount_reason,kind,method,method_split,method_note,staff_name,paid_at,pass_id,item,sales_excluded').eq('member_id', id).order('paid_at', { ascending: true }),
     supabase.from('crm_locker_assignments').select('locker_no,status,starts_on,ends_on,price_paid,billing').eq('member_id', id).order('starts_on', { ascending: true }),
     supabase.from('crm_inquiries').select('inquired_at,raw_note,result').eq('member_id', id).order('inquired_at', { ascending: true }),
-    supabase.from('crm_events').select('kind,body,staff_name,at').eq('member_id', id).order('at', { ascending: false }).limit(30),
+    supabase.from('crm_events').select('id,kind,body,staff_name,at').eq('member_id', id).order('at', { ascending: false }).limit(30),
     supabase.from('crm_attendance').select('checked_at').eq('member_id', id).gte('checked_at', new Date(Date.now() - 56 * DAY).toISOString()),
     subsMap(),
     supabase.from('crm_tasks').select('task_key,kind,done_at,done_by,result,method,next_on').eq('member_id', id).neq('kind', 'snooze').order('done_at', { ascending: false }).limit(1),
@@ -2928,6 +2951,10 @@ async function member({ id }) {
   const trialSet = new Set(livePs.length && livePs.every((p) => /체험|^PT ?3회$/.test(p.product_name || '')) ? [id] : []);
   const dm = markTrial([decorate(safe, today, S)], trialSet)[0];
   const lc = (lastC.data || [])[0] || null, visitDays = [...new Set(att.data.map((a) => kstDate(a.checked_at)))];
+  // 지금 쓰는 락커의 비밀번호 (락커 판과 같은 값). 회원 화면에서 번호와 같이 보여 준다
+  const myLk = lockers.data.filter((l) => ['사용 중', '예정', '홀딩'].includes(l.status || '사용 중')).map((l) => l.locker_no);
+  const lockerCodes = {};
+  if (myLk.length) { const lc2 = await supabase.from('crm_lockers').select('number,lock_code').in('number', myLk); if (!lc2.error) lc2.data.forEach((x) => { if (x.lock_code) lockerCodes[x.number] = x.lock_code; }); }
   return [200, {
     status: status3(dm, today, lc, visitDays),
     hold: await (async () => { const C = await holdContext(id); const h = C.open.filter((x) => x.ends_on).sort((a, b) => a.starts_on.localeCompare(b.starts_on))[0]; return { can: C.passes.length > 0, passes: C.passes.map((p) => ({ id: p.id, product_name: p.product_name, ends_on: p.ends_on, status: p.status })), lockers: C.lockers.map((l) => ({ locker_no: l.locker_no, ends_on: l.ends_on, status: l.status })), now: h ? { starts_on: h.starts_on, ends_on: h.ends_on, reason: h.reason, started: h.starts_on <= today } : null, flag: C.passes.some((p) => p.status === '홀딩') }; })(),
@@ -2936,7 +2963,7 @@ async function member({ id }) {
       subscription: sb ? { id: sb.id, name: sb.name, plan: sb.plan, addons: sb.addons || [], status: sb.status, next_billing_date: sb.next_billing_date, phone4: digitsOf(sb.phone).slice(-4), linked: safe.subscriber_id === sb.id } : null },
     passes: passes.data, payments: payments.data,
     lockers: lockers.data.map(({ lock_code, ...l }) => l),
-    lockerPending: lockerPendingOf(passes.data, lockers.data, today),
+    lockerPending: lockerPendingOf(passes.data, lockers.data, today), lockerCodes,
     inquiries: inquiries.data, events: events.data, weeks, attTotal: att.data.length, monthVisits: att.data.filter((x) => kstDate(x.checked_at).slice(0, 7) === today.slice(0, 7)).length,
   }];
 }
@@ -3393,7 +3420,7 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 const WRITES = ['checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
