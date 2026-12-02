@@ -216,6 +216,91 @@ async function paymentsWithGroup(fromISO, known, toISO, pre) {
   return pays.map((p) => { const ps = pm[p.pass_id] || {}; return { ...p, day: kstDate(p.paid_at), group: salesGroup(ps.product_name || p.item, ps.category) }; }); // 이용권 없는 결제(매출장에서 넣은 것)는 항목 이름으로 나눈다
 }
 
+
+// ---------- 구독 × 출석 (구독 관리자 화면에서 부른다 · 보기 전용) ----------
+// 출석 기록의 원본은 CRM 하나. 관리자 화면에는 판단에 필요한 요약만 내려 준다.
+// 구독을 이어간 기간: 가입(signup)·복귀(return)로 시작해서 해지(cancel)로 끝나는 구간. 결제 실패는 끊긴 것으로 치지 않는다.
+function subIntervals(events, sub, today) {
+  const out = []; let start = null, last = null;
+  (events || []).slice().sort((a, b) => String(a.occurred_at).localeCompare(String(b.occurred_at))).forEach((e) => {
+    const d = kstDate(e.occurred_at); last = d;
+    if ((e.event_type === 'signup' || e.event_type === 'return') && !start) start = d;
+    else if (e.event_type === 'cancel' && start) { out.push([start, d]); start = null; }
+  });
+  const live = sub && sub.status !== 'cancelled';
+  if (live && !start) start = last || (sub.created_at ? kstDate(sub.created_at) : today);       // 기록에는 끊겼는데 지금 구독 중: 마지막 기록부터로 본다
+  if (!live && start) { out.push([start, sub && sub.cancelled_at ? kstDate(sub.cancelled_at) : last || start]); start = null; } // 기록에는 이어지는데 지금 해지 상태
+  if (start) out.push([start, null]);
+  return out;
+}
+async function subAttendBase() {
+  return memo('sub_attend_base', 60000, async () => {
+    const today = todayKST(), from = addDaysYMD(today, -220);
+    const [subs, evs, mems] = await Promise.all([
+      selectAll(() => supabase.from('subscribers').select('id,name,plan,status,created_at,cancelled_at,start_date')),
+      selectAll(() => supabase.from('subscription_events').select('subscriber_id,event_type,occurred_at').in('event_type', ['signup', 'return', 'cancel'])),
+      selectAll(() => supabase.from('crm_members').select('id,name,subscriber_id,last_attended_on,total_visits').not('subscriber_id', 'is', null)),
+    ]);
+    const ids = mems.map((m) => m.id), chunks = [];
+    for (let i = 0; i < ids.length; i += 150) chunks.push(ids.slice(i, i + 150));
+    const att = (await Promise.all(chunks.map((c) => selectAll(() => supabase.from('crm_attendance').select('member_id,checked_at').in('member_id', c).gte('checked_at', `${from}T00:00:00+09:00`))))).flat();
+    const days = {}; att.forEach((a) => { (days[a.member_id] = days[a.member_id] || new Set()).add(kstDate(a.checked_at)); });
+    const evBy = {}; evs.forEach((e) => { (evBy[e.subscriber_id] = evBy[e.subscriber_id] || []).push(e); });
+    const memBy = {}; mems.forEach((m) => { memBy[m.subscriber_id] = m; });
+    const rows = subs.map((sb) => { const m = memBy[sb.id] || null; return { sub: sb, member: m, iv: subIntervals(evBy[sb.id], sb, today), days: m ? [...(days[m.id] || [])].sort() : [] }; });
+    return { today, from, rows };
+  });
+}
+const daysIn = (days, a, b) => days.filter((d) => d > a && d <= b).length; // a 다음 날부터 b까지 온 날 수
+// 구독자 한 명: 이어간 기간 + 출석 요약
+async function subAttend({ subscriber_id }) {
+  if (!subscriber_id || typeof subscriber_id !== 'string') return [400, { error: '필수 정보 누락' }];
+  const { today, rows } = await subAttendBase();
+  const r = rows.find((x) => x.sub.id === subscriber_id);
+  if (!r) return [404, { error: '구독자를 찾지 못했어요' }];
+  const cur = r.iv[r.iv.length - 1] || null, end = cur ? cur[1] || today : today;
+  const keep = cur ? { since: cur[0], until: cur[1], days: daysBetween(cur[0], end) + 1, ongoing: !cur[1] } : null;
+  const totalDays = r.iv.reduce((a, [s, e]) => a + daysBetween(s, e || today) + 1, 0);
+  if (!r.member) return [200, { linked: false, name: r.sub.name, status: r.sub.status, keep, streaks: r.iv.length, total_days: totalDays }];
+  const d = r.days, ym = today.slice(0, 7), pm = addDaysYMD(`${ym}-01`, -1).slice(0, 7);
+  const mon = addDaysYMD(today, -((new Date(`${today}T00:00:00Z`).getUTCDay() + 6) % 7)); // 이번 주 월요일
+  const weeks = []; for (let i = 7; i >= 0; i--) { const a = addDaysYMD(mon, -7 * i); weeks.push({ from: a, n: d.filter((x) => x >= a && x <= addDaysYMD(a, 6)).length }); }
+  const last = r.member.last_attended_on && (!d.length || r.member.last_attended_on > d[d.length - 1]) ? r.member.last_attended_on : d[d.length - 1] || r.member.last_attended_on || null;
+  const sinceN = keep ? d.filter((x) => x >= keep.since && x <= end).length : null;
+  return [200, { linked: true, member_id: r.member.id, name: r.sub.name, status: r.sub.status, keep, streaks: r.iv.length, total_days: totalDays,
+    month_visits: d.filter((x) => x.slice(0, 7) === ym).length, prev_month_visits: d.filter((x) => x.slice(0, 7) === pm).length, visits_30: daysIn(d, addDaysYMD(today, -30), today),
+    last_attended_on: last, days_absent: last ? daysBetween(last, today) : null, weeks,
+    visits_since: sinceN, per_week: keep && sinceN != null && keep.days >= 7 && keep.since >= addDaysYMD(today, -219) ? Math.round((sinceN / (keep.days / 7)) * 10) / 10 : null }];
+}
+// 구독 전체: 출석 분포 · 결제만 되고 안 오는 분 · 달마다 추이 · 해지 전 출석
+async function subAttendStats() {
+  const { today, rows } = await subAttendBase();
+  const activeAt = (r, day) => r.iv.find(([s, e]) => s <= day && (!e || e > day)) || null;
+  const liveNow = rows.filter((r) => r.sub.status !== 'cancelled'), linked = liveNow.filter((r) => r.member);
+  const bucket = (n) => (n === 0 ? 0 : n <= 3 ? 1 : n <= 7 ? 2 : 3), LABEL = ['0회', '1~3회', '4~7회', '8회 이상'];
+  const dist = LABEL.map((k) => ({ k, n: 0 }));
+  linked.forEach((r) => { dist[bucket(daysIn(r.days, addDaysYMD(today, -30), today))].n++; });
+  // 결제만 되고 안 오는 분: 구독을 30일 넘게 이어 왔는데 최근 30일 동안 한 번도 안 온 분
+  const ghostAt = (r, day) => { const iv = activeAt(r, day); return !!iv && iv[0] <= addDaysYMD(day, -30) && daysIn(r.days, addDaysYMD(day, -30), day) === 0; };
+  const ghosts = linked.filter((r) => ghostAt(r, today)).map((r) => { const last = r.days[r.days.length - 1] || r.member.last_attended_on || null; const iv = activeAt(r, today);
+    return { subscriber_id: r.sub.id, member_id: r.member.id, name: r.sub.name, plan: r.sub.plan, status: r.sub.status, since: iv ? iv[0] : null, last_attended_on: last, days_absent: last ? daysBetween(last, today) : null }; })
+    .sort((a, b) => (b.days_absent ?? 9999) - (a.days_absent ?? 9999));
+  // 달마다 추이 (지난 6개월 말일 + 오늘): 그날 구독 중이던 분 가운데 안 오던 분
+  const marks = []; let first = `${today.slice(0, 7)}-01`;
+  for (let i = 0; i < 6; i++) { const end = addDaysYMD(first, -1); marks.unshift({ label: `${+end.slice(5, 7)}월`, day: end }); first = `${end.slice(0, 7)}-01`; }
+  marks.push({ label: '지금', day: today });
+  const withMember = rows.filter((r) => r.member);
+  const trend = marks.map(({ label, day }) => { const act = withMember.filter((r) => activeAt(r, day)), old = act.filter((r) => activeAt(r, day)[0] <= addDaysYMD(day, -30)), g = old.filter((r) => ghostAt(r, day)).length;
+    return { label, day, active: act.length, over30: old.length, ghosts: g, rate: old.length ? Math.round((g / old.length) * 100) : null }; });
+  // 해지 전 4주 출석: 최근 180일 안에 해지한 분 (해지한 날 앞 28일)
+  const since = addDaysYMD(today, -180), before = [];
+  withMember.forEach((r) => r.iv.forEach(([s, e]) => { if (e && e >= since && e <= today && daysBetween(s, e) >= 28) before.push(daysIn(r.days, addDaysYMD(e, -28), e)); }));
+  const stay = linked.filter((r) => { const iv = activeAt(r, today); return iv && iv[0] <= addDaysYMD(today, -28); }).map((r) => daysIn(r.days, addDaysYMD(today, -28), today));
+  const avg = (a) => (a.length ? Math.round((a.reduce((x, y) => x + y, 0) / a.length) * 10) / 10 : null);
+  return [200, { asof: today, live: liveNow.length, linked: linked.length, unlinked: liveNow.length - linked.length, dist, ghosts, trend,
+    churn: { n: before.length, avg_before: avg(before), zero: before.filter((n) => n === 0).length, low: before.filter((n) => n >= 1 && n <= 3).length, ok: before.filter((n) => n >= 4).length, stay_n: stay.length, stay_avg: avg(stay) } }];
+}
+
 // ---------- 복귀 ----------
 // 복귀한 날: 이용권이 끊긴 지 2주(복귀 안내 기간)를 넘겨서 다시 등록했으면 그 등록일. 끊김 없이 이어서 재등록한 분은 없음(null).
 // 락커·운동복은 빼고 본다. PT는 만료가 없으므로 등록 뒤 반년은 다니는 중으로 친다. 매출 구분(신규/재등록)과는 상관없다.
@@ -3521,7 +3606,7 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { rev, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { rev, subAttend, subAttendStats, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 // ---------- 다른 기기에도 바로 보이게: '마지막으로 바뀐 시각' ----------
