@@ -925,7 +925,7 @@ async function attendanceDay({ date }) {
   ]);
   const mem = {}, pass = {}, pt = {}, monthN = {};
   mres.forEach(({ data, error }) => { if (error) throw error; markTrial(data.map((m) => decorate(m, today, subs)), trial).forEach((m) => { mem[m.id] = m; }); });
-  pres.forEach((data) => { data.forEach((p) => { if (salesGroup(p.product_name, p.category) === 'PT') { if (!pt[p.member_id] || ACTIVE_ST.includes(p.status)) pt[p.member_id] = p.product_name; return; } if (!ACTIVE_ST.includes(p.status)) return; if (!pass[p.member_id] || String(p.ends_on) > String(pass[p.member_id].ends_on)) pass[p.member_id] = p; }); });
+  pres.forEach((data) => { data.forEach((p) => { if (salesGroup(p.product_name, p.category) === 'PT') { if (!pt[p.member_id] || ACTIVE_ST.includes(p.status)) pt[p.member_id] = p.product_name; return; } if (!ACTIVE_ST.includes(p.status) || isAddon(p)) return; if (!pass[p.member_id] || String(p.ends_on) > String(pass[p.member_id].ends_on)) pass[p.member_id] = p; }); });
   ares.forEach((l) => uniqDays(l).forEach((a) => { monthN[a.member_id] = (monthN[a.member_id] || 0) + 1; }));
   // 한 사람이 여러 번 찍으면 처음 입장 기준 한 줄 + 횟수
   const seen = {}, list = [];
@@ -1453,11 +1453,29 @@ async function passUpdate({ id, product_name, status, starts_on, ends_on, total_
   if (t0 != null && r0 != null && r0 > t0) return [400, { error: '남은 횟수가 전체 횟수보다 많아요' }];
   if (price_paid !== undefined) patch.price_paid = intOrNull(price_paid) || 0;
   const LABEL = { product_name: '상품명', status: '상태', starts_on: '시작일', ends_on: '만료일', total_count: '전체 횟수', remaining_count: '남은 횟수', price_paid: '결제 금액' };
+  // 시작일을 뒤로(또는 앞으로) 옮겼는데 상태를 따로 고르지 않았으면 '예정' ↔ '사용 중'을 날짜에 맞춘다
+  const today = todayKST();
+  if (patch.status === undefined && patch.starts_on !== undefined && s0 && ['사용 중', '예정'].includes(p.status)) { const want = s0 > today ? '예정' : '사용 중'; if (want !== p.status) patch.status = want; }
   const changes = Object.keys(patch).filter((k) => String(patch[k] ?? '') !== String(p[k] ?? ''));
+  // 락커 이용권이면 같은 기간으로 잡혀 있던 락커 배정도 같이 옮긴다 (이용권만 고쳐서 락커가 두 줄로 겹치던 문제)
+  let lockSync = null;
+  if (/락커/.test(p.product_name || '') && changes.some((k) => k === 'starts_on' || k === 'ends_on')) {
+    const la = await supabase.from('crm_locker_assignments').select('id,locker_no,status,starts_on,ends_on').eq('member_id', p.member_id).eq('billing', '기간 결제').in('status', ['사용 중', '예정', '만료']);
+    if (la.error) throw la.error;
+    const hit = la.data.filter((a) => a.starts_on === p.starts_on && a.ends_on === p.ends_on);
+    if (hit.length === 1) {
+      const a = hit[0];
+      const busy = await supabase.from('crm_locker_assignments').select('member_id,starts_on,ends_on').eq('locker_no', a.locker_no).in('status', ['사용 중', '예정', '홀딩']).neq('member_id', p.member_id);
+      if (busy.error) throw busy.error;
+      if (busy.data.some((x) => (!x.ends_on || !s0 || x.ends_on >= s0) && (!e0 || !x.starts_on || x.starts_on <= e0))) return [409, { error: `그 기간에는 ${a.locker_no}번 락커를 다른 회원이 쓰고 있어요` }];
+      lockSync = { id: a.id, locker_no: a.locker_no, starts_on: s0, ends_on: e0, status: s0 && s0 > today ? '예정' : e0 && e0 < today ? '만료' : '사용 중' };
+    }
+  }
   if (changes.length) {
     const upd = {}; changes.forEach((k) => { upd[k] = patch[k]; });
     const { error } = await supabase.from('crm_passes').update(upd).eq('id', id);
     if (error) throw error;
+    if (lockSync) { const u = await supabase.from('crm_locker_assignments').update({ starts_on: lockSync.starts_on, ends_on: lockSync.ends_on, status: lockSync.status }).eq('id', lockSync.id); if (u.error) throw u.error; clearCache(); }
   }
   let methodNote = '';
   if (method !== undefined && method !== null) {
@@ -1468,7 +1486,7 @@ async function passUpdate({ id, product_name, status, starts_on, ends_on, total_
   }
   // 회원의 만료일·단계도 맞춘다 (PT 제외, 쓰는 중인 이용권 중 가장 늦은 만료일)
   if (changes.some((k) => ['status', 'ends_on', 'product_name'].includes(k))) await syncMemberEnd(p.member_id);
-  const body = changes.map((k) => `${LABEL[k]} ${p[k] ?? '-'} → ${patch[k] ?? '-'}`).concat(methodNote ? [methodNote] : []).join(', ');
+  const body = changes.map((k) => `${LABEL[k]} ${p[k] ?? '-'} → ${patch[k] ?? '-'}`).concat(methodNote ? [methodNote] : []).concat(lockSync ? [`${lockSync.locker_no}번 락커 기간도 같이 맞춤`] : []).join(', ');
   if (body) await supabase.from('crm_events').insert({ member_id: p.member_id, kind: '이용권 수정', body: `${p.product_name} · ${body}`.slice(0, 500), staff_name: staff ? String(staff).slice(0, 20) : null });
   return member({ id: p.member_id });
 }
@@ -1906,29 +1924,40 @@ async function regItem(it, member_id, today) {
   const lm = months != null && months !== '' ? Math.max(1, Math.min(36, Math.round(+months))) : null;
   if (lm && /락커/.test(prod.name)) prod = { ...prod, months: lm, name: /개월/.test(prod.name) ? prod.name : `${prod.name} ${lm}개월` };
   if (prod.category === '월구독') return { err: [400, { error: '월구독은 홈페이지에서 가입해요 (자동결제)' }] };
-  const s = starts_on || today;
+  let s = starts_on || today;
   if (!isDate(s)) return { err: [400, { error: `${prod.name}: 시작일을 다시 확인해주세요` }] };
   const amt = Math.round(Number(String(amount ?? '').replace(/[^\d]/g, '')));
   if (!Number.isFinite(amt) || amt < 0 || amt > 50000000) return { err: [400, { error: `${prod.name}: 금액을 다시 확인해주세요` }] };
   const isPT = salesGroup(prod.name, prod.category) === 'PT';
   // 체험(체험 PT 3회 등)은 시작일부터 14일이 만료
-  const e = ends_on || (prod.months ? ymdAddMonths(s, prod.months) : (prod.category === '체험' || isTrialPT(prod.name, amt) ? addDaysYMD(s, 13) : null));
+  let e = ends_on || (prod.months ? ymdAddMonths(s, prod.months) : (prod.category === '체험' || isTrialPT(prod.name, amt) ? addDaysYMD(s, 13) : null));
   if (e && !isDate(e)) return { err: [400, { error: `${prod.name}: 만료일을 다시 확인해주세요` }] };
   if (e && e < s) return { err: [400, { error: `${prod.name}: 만료일이 시작일보다 빨라요` }] };
   const cnt = sessions != null && sessions !== '' ? Math.max(1, Math.min(200, Math.round(+sessions))) : prod.sessions;
   if (isPT && !cnt) return { err: [400, { error: 'PT 횟수를 적어주세요' }] };
   const isLocker = /락커/.test(prod.name);
   const lockNo = locker_no != null && locker_no !== '' ? Math.round(+locker_no) : null;
+  let moved = null;
   if (isLocker && lockNo != null) {
     const data = await ensureLocker(lockNo);
     if (!data) return { err: [400, { error: `${lockNo}번 락커가 없어요` }] };
     if (data.broken) return { err: [400, { error: `${lockNo}번 락커는 고장으로 표시돼 있어요` }] };
-    const busy = await supabase.from('crm_locker_assignments').select('member_id,starts_on,ends_on').eq('locker_no', lockNo).in('status', ['사용 중', '예정', '홀딩']);
+    const busy = await supabase.from('crm_locker_assignments').select('member_id,starts_on,ends_on,billing').eq('locker_no', lockNo).in('status', ['사용 중', '예정', '홀딩']);
     if (busy.error) throw busy.error;
+    // 이 회원이 이미 쓰고 있는 같은 번호(기간 결제)와 겹치면 중복으로 넣지 않고, 쓰던 기간이 끝난 다음 날부터 이어서 시작한다
+    // (이미 연장해 둔 기간이 또 있으면 그 뒤로 — 겹치는 게 없을 때까지)
+    for (let i = 0; member_id && i < 6; i++) {
+      const mine = busy.data.filter((x) => x.member_id === member_id && x.billing === '기간 결제' && x.ends_on && x.ends_on >= s && (!e || !x.starts_on || x.starts_on <= e)).sort((a, b) => String(b.ends_on).localeCompare(String(a.ends_on)))[0];
+      if (!mine) break;
+      const ns = addDaysYMD(mine.ends_on, 1), wasDefault = !e || (prod.months && e === ymdAddMonths(s, prod.months));
+      const ne = prod.months && wasDefault ? ymdAddMonths(ns, prod.months) : e ? addDaysYMD(e, daysBetween(s, ns)) : e;
+      moved = { locker_no: lockNo, until: mine.ends_on, starts_on: ns, ends_on: ne };
+      s = ns; e = ne;
+    }
     if (busy.data.some((x) => x.member_id !== member_id && (!x.ends_on || x.ends_on >= s) && (!e || !x.starts_on || x.starts_on <= e))) return { err: [409, { error: `${lockNo}번은 다른 회원이 쓰고 있어요` }] };
   }
   const code = isLocker && lockNo != null && lock_code != null && String(lock_code).trim() ? String(lock_code).trim().slice(0, 20) : null;
-  return { prod, s, e, cnt, isPT, isLocker, lockNo, amt, code, trainer: isPT && trainer ? String(trainer).slice(0, 20) : null, reason: discount_reason ? String(discount_reason).slice(0, 100) : null };
+  return { prod, s, e, cnt, isPT, isLocker, lockNo, amt, code, moved, trainer: isPT && trainer ? String(trainer).slice(0, 20) : null, reason: discount_reason ? String(discount_reason).slice(0, 100) : null };
 }
 // 등록: 상품 하나, 또는 extras에 담긴 상품까지 한 번에 (회원권 + 락커 + 운동복 + PT …). 결제 방법·결제일·담당은 한 번만 받고, 이용권·결제 기록은 상품마다 따로 만든다.
 async function register({ inquiry_id, member_id, new_member, product_id, custom, starts_on, ends_on, sessions, trainer, locker_no, months, amount, discount_reason, method, split, method_note, kind, staff, paid_on, lock_code, extras }) {
@@ -2043,7 +2072,7 @@ async function register({ inquiry_id, member_id, new_member, product_id, custom,
     await supabase.from('crm_events').insert(items.map((it) => ({ member_id: mid, kind: '등록', body: `${it.k} · ${it.prod.name} · ${it.amt.toLocaleString()}원${howOf(it) ? ` (${howOf(it)})` : ''}${note ? ` · ${note}` : ''}${it.lockNo != null && it.isLocker ? ` · ${it.lockNo}번 락커` : ''} · ${it.s}${it.e ? ` ~ ${it.e}` : ''}${pd !== today ? ` · 결제일 ${+pd.slice(5, 7)}.${+pd.slice(8)}` : ''}${multi ? ` · 함께 등록 ${items.length}건` : ''}`.slice(0, 500), staff_name: st })));
     clearCache();
     const [code, body] = await member({ id: mid });
-    return [code, { ...body, registered: { pass_id: main.pass_id, payment_id: main.payment_id, created, total, items: items.map((it) => ({ pass_id: it.pass_id, payment_id: it.payment_id, name: it.prod.name, amount: it.amt, kind: it.k, locker_no: it.lockNo })) } }];
+    return [code, { ...body, registered: { pass_id: main.pass_id, payment_id: main.payment_id, created, total, items: items.map((it) => ({ pass_id: it.pass_id, payment_id: it.payment_id, name: it.prod.name, amount: it.amt, kind: it.k, locker_no: it.lockNo, starts_on: it.s, ends_on: it.e, moved: it.moved || null })) } }];
   } catch (err) {
     for (const f of undo.reverse()) { try { await f(); } catch (e2) {} }
     if (created) { try { await supabase.from('crm_members').delete().eq('id', mid); } catch (e2) {} }
