@@ -3004,14 +3004,17 @@ function parseBirth(v) {
   return iso;
 }
 // 사람 카드에서 생년월일·성별 고치기
-async function memberInfo({ id, birth, gender, staff }) {
+async function memberInfo({ id, birth, gender, trainer, staff }) {
   if (!id) return [400, { error: '필수 정보 누락' }];
   const patch = {};
+  // 담당 직원: 회원 창 드롭다운에서 고른다 (빈 값 = 담당 없음)
+  if (trainer !== undefined) patch.trainer = trainer ? String(trainer).trim().slice(0, 20) || null : null;
   if (birth !== undefined) { const bd = parseBirth(birth); if (bd === false) return [400, { error: '생년월일은 6자리로 적어주세요 (예: 900315)' }]; patch.birth = bd; }
   if (gender !== undefined) patch.gender = GENDER[gender] || null;
   if (!Object.keys(patch).length) return [400, { error: '바꿀 내용이 없어요' }];
   const { error } = await supabase.from('crm_members').update(patch).eq('id', id);
   if (error) throw error;
+  if (trainer !== undefined) { console.log('memberInfo trainer', id, patch.trainer, staff || ''); clearCache(); }
   return member({ id });
 }
 // 이력 한 줄 지우기: 잘못 남긴 메모·연락 기록만. 등록·결제·환불·홀딩 같은 기록은 매출·이용권과 어긋나지 않게 여기서 못 지운다
