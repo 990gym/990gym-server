@@ -3484,9 +3484,26 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { rev, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
+// ---------- 다른 기기에도 바로 보이게: '마지막으로 바뀐 시각' ----------
+// 회원·이용권·출석·락커·할 일처럼 화면에 보이는 것이 바뀌는 요청이 끝나면 바뀐 시각을 DB에 한 줄 남긴다.
+// 열려 있는 CRM 화면은 10초마다 이 시각만 가볍게 묻고(rev), 달라졌으면 보고 있던 화면을 조용히 다시 불러온다.
+// 서버 여러 대가 저마다 잠깐 기억해 둔 목록도, 더 새로운 시각을 보는 순간 비운다.
+const CHANGES = new Set(['contactUpdate', 'holdStart', 'holdEnd', 'passExtend', 'memberInfo', 'passRefund', 'crewPay', 'lockerReclaim', 'lockerPlace', 'lockerCode', 'lockerMove', 'memberMemo', 'attendAdd', 'attendRemove', 'eventDelete',
+  'kioskRegister', 'checkin', 'photoUpload', 'staffPunch', 'staffAttendanceSave', 'taskDone', 'taskUndo', 'subLink', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'ptSession', 'ptAssign', 'ptSetLeft', 'passUpdate', 'paymentMethod', 'taskSnooze', 'register', 'registerUndo', 'subLocker']);
+let REV_SEEN = 0;
+function seeRev(t) { t = Number(t) || 0; if (t > REV_SEEN && t < Date.now() + 60000) { REV_SEEN = t; clearCache(); } }
+async function bumpRev(t) {
+  const { error } = await supabase.from('crm_settings').upsert({ key: 'rev', value: { t }, updated_at: new Date(t).toISOString() }, { onConflict: 'key' });
+  if (error) console.error('bumpRev', error.message);
+}
+async function rev() {
+  const t = await memo('rev', 2000, async () => { const r = await supabase.from('crm_settings').select('value').eq('key', 'rev').maybeSingle(); return r.data && r.data.value ? Number(r.data.value.t) || 0 : 0; });
+  seeRev(t);
+  return [200, { t }];
+}
 const WRITES = ['checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
 
 export default async function handler(req, res) {
@@ -3515,7 +3532,7 @@ export default async function handler(req, res) {
     } catch (e) { console.error('login', e); return res.status(500).json({ error: '서버 오류' }); }
   }
   if (params.action === 'cron') {
-    try { const [code, body] = await cronRun(params); return res.status(code).json(body); } catch (e) { console.error('cron', params.job, e); return res.status(500).json({ error: '서버 오류' }); }
+    try { const [code, body] = await cronRun(params); if (code === 200 && params.job === 'nightly') { clearCache(); await bumpRev(Date.now()); } /* 자정에 단계·상태가 바뀌면 켜 둔 화면도 새로 */ return res.status(code).json(body); } catch (e) { console.error('cron', params.job, e); return res.status(500).json({ error: '서버 오류' }); }
   }
   if (params.action === 'photoImport') {
     try { const [code, body] = await photoImport(params); return res.status(code).json(body); } catch (e) { console.error('photoImport', e); return res.status(500).json({ error: '서버 오류' }); }
@@ -3534,8 +3551,16 @@ export default async function handler(req, res) {
   if (!kiosk && !(await tokenOk(tk))) return res.status(401).json({ error: '로그인이 필요해요' });
   try {
     const t0 = Date.now();
+    if (params.rev) seeRev(params.rev); // 화면이 알고 있는 '바뀐 시각'이 더 새로우면, 기억해 둔 목록을 비우고 새로 읽는다
     const [code, body] = await fn(params);
-    console.log(`[시간] ${params.action} ${Date.now() - t0}ms`); // 어느 화면이 느린지 기록에서 본다
+    if (params.action !== 'rev') console.log(`[시간] ${params.action} ${Date.now() - t0}ms`); // 어느 화면이 느린지 기록에서 본다
+    // 바뀌는 요청이 잘 끝났으면 바뀐 시각을 남긴다 (노션 가져오기는 실제로 가져왔을 때만). 서울 서버는 대답을 먼저 보내고 뒤에서 남긴다.
+    const changed = code === 200 && (CHANGES.has(params.action) || (params.action === 'notionSync' && body && body.connected && !body.skipped));
+    if (changed) {
+      const t = Date.now(); REV_SEEN = Math.max(REV_SEEN, t); clearCache();
+      await later(bumpRev(t));
+      if (body && typeof body === 'object' && !Array.isArray(body)) return res.status(code).json({ ...body, _rev: t });
+    }
     return res.status(code).json(body);
   } catch (e) {
     console.error('crm', params.action, e);
