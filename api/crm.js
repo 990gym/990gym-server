@@ -252,6 +252,15 @@ async function subAttendBase() {
   });
 }
 const daysIn = (days, a, b) => days.filter((d) => d > a && d <= b).length; // a 다음 날부터 b까지 온 날 수
+// 구독 관리자 목록에 띄울 회원 사진: subscriber_id → 사진 서명 주소 (보기 전용)
+// CRM 회원과 연결돼 있고 사진이 있는 구독자만. 주소는 photoUrls()가 한 번에 받아 40분 동안 다시 쓴다
+async function subPhotos() {
+  const rows = await selectAll(() => supabase.from('crm_members').select('subscriber_id,photo_path').not('subscriber_id', 'is', null).not('photo_path', 'is', null));
+  const urls = await photoUrls(rows.map((r) => r.photo_path));
+  const photos = {};
+  rows.forEach((r) => { const u = urls[r.photo_path]; if (u && !photos[r.subscriber_id]) photos[r.subscriber_id] = u; });
+  return [200, { photos }];
+}
 // 구독자 한 명: 이어간 기간 + 출석 요약
 async function subAttend({ subscriber_id }) {
   if (!subscriber_id || typeof subscriber_id !== 'string') return [400, { error: '필수 정보 누락' }];
@@ -3606,7 +3615,7 @@ async function tokenOk(tk) {
   return ok;
 }
 
-const ACTIONS = { rev, subAttend, subAttendStats, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { rev, subAttend, subAttendStats, subPhotos, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 // ---------- 다른 기기에도 바로 보이게: '마지막으로 바뀐 시각' ----------
