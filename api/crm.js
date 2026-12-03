@@ -1273,6 +1273,14 @@ async function todayQueue() {
   });
   items.sort((a, b) => (a.done - b.done) || (!!b.in_gym - !!a.in_gym) || DUE[a.due] - DUE[b.due] || (b.stake || 0) - (a.stake || 0) || String(a.name).localeCompare(String(b.name)));
   const open = items.filter((x) => !x.done);
+  // 할 일 줄의 회원 사진 (서명 주소는 40분 기억). 실패해도 목록은 그대로
+  try {
+    const ids = [...new Set(items.map((x) => x.member_id).filter(Boolean))];
+    if (ids.length) {
+      const { data: ph } = await supabase.from('crm_members').select('id,photo_path').in('id', ids).not('photo_path', 'is', null);
+      if (ph && ph.length) { const urls = await photoUrls(ph.map((r) => r.photo_path)), pm = {}; ph.forEach((r) => { if (urls[r.photo_path]) pm[r.id] = urls[r.photo_path]; }); items.forEach((x) => { if (pm[x.member_id]) x.photo_url = pm[x.member_id]; }); }
+    }
+  } catch (e) { console.error('todayQueue photos', e.message); }
   return [200, {
     today, now: new Date().toISOString(), items,
     stake: { total: e.totals.risk, members: e.totals.members, est: e.totals.est },
