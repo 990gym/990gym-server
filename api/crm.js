@@ -1565,7 +1565,7 @@ const PAY_METHODS = ['카드', '현금', '계좌이체'];
 const PASS_STATUS = ['사용 중', '예정', '홀딩', '만료', '무효'];
 const iso2 = (t) => new Date(t).toISOString().slice(0, 10);
 const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
-async function passUpdate({ id, product_name, status, starts_on, ends_on, total_count, remaining_count, price_paid, method, staff }) {
+async function passUpdate({ id, product_name, status, starts_on, ends_on, registered_on, total_count, remaining_count, price_paid, method, staff }) {
   if (!id) return [400, { error: '필수 정보 누락' }];
   const cur = await supabase.from('crm_passes').select('*').eq('id', id).maybeSingle();
   if (cur.error) throw cur.error;
@@ -1578,12 +1578,18 @@ async function passUpdate({ id, product_name, status, starts_on, ends_on, total_
   if (ends_on !== undefined) { if (ends_on && !isDate(ends_on)) return [400, { error: '만료일을 다시 확인해주세요' }]; patch.ends_on = ends_on || null; }
   const s0 = patch.starts_on !== undefined ? patch.starts_on : p.starts_on, e0 = patch.ends_on !== undefined ? patch.ends_on : p.ends_on;
   if (s0 && e0 && e0 < s0) return [400, { error: '만료일이 시작일보다 빨라요' }];
+  // 결제일: 이용권의 등록일 + 그 결제 기록의 날짜를 같이 옮긴다 (매출장 날짜가 따라 바뀐다)
+  if (registered_on !== undefined && registered_on) {
+    if (!isDate(registered_on)) return [400, { error: '결제일을 다시 확인해주세요' }];
+    if (registered_on > todayKST()) return [400, { error: '결제일은 오늘보다 늦을 수 없어요' }];
+    patch.registered_on = registered_on;
+  }
   if (total_count !== undefined) patch.total_count = intOrNull(total_count);
   if (remaining_count !== undefined) patch.remaining_count = intOrNull(remaining_count);
   const t0 = patch.total_count !== undefined ? patch.total_count : p.total_count, r0 = patch.remaining_count !== undefined ? patch.remaining_count : p.remaining_count;
   if (t0 != null && r0 != null && r0 > t0) return [400, { error: '남은 횟수가 전체 횟수보다 많아요' }];
   if (price_paid !== undefined) patch.price_paid = intOrNull(price_paid) || 0;
-  const LABEL = { product_name: '상품명', status: '상태', starts_on: '시작일', ends_on: '만료일', total_count: '전체 횟수', remaining_count: '남은 횟수', price_paid: '결제 금액' };
+  const LABEL = { product_name: '상품명', status: '상태', registered_on: '결제일', starts_on: '시작일', ends_on: '만료일', total_count: '전체 횟수', remaining_count: '남은 횟수', price_paid: '결제 금액' };
   // 시작일을 뒤로(또는 앞으로) 옮겼는데 상태를 따로 고르지 않았으면 '예정' ↔ '사용 중'을 날짜에 맞춘다
   const today = todayKST();
   if (patch.status === undefined && patch.starts_on !== undefined && s0 && ['사용 중', '예정'].includes(p.status)) { const want = s0 > today ? '예정' : '사용 중'; if (want !== p.status) patch.status = want; }
@@ -1607,6 +1613,18 @@ async function passUpdate({ id, product_name, status, starts_on, ends_on, total_
     const { error } = await supabase.from('crm_passes').update(upd).eq('id', id);
     if (error) throw error;
     if (lockSync) { const u = await supabase.from('crm_locker_assignments').update({ starts_on: lockSync.starts_on, ends_on: lockSync.ends_on, status: lockSync.status }).eq('id', lockSync.id); if (u.error) throw u.error; clearCache(); }
+    if (changes.includes('registered_on')) {
+      // 이 이용권의 결제 기록(환불 빼고) 중 원래 결제일에 찍힌 것만 새 날짜로. 시각(시:분)은 그대로 둔다
+      const pr = await supabase.from('crm_payments').select('id,paid_at,kind').eq('pass_id', id).neq('kind', '환불');
+      if (pr.error) throw pr.error;
+      const rows = (pr.data || []).filter((x) => x.paid_at && (p.registered_on ? kstDate(x.paid_at) === p.registered_on : pr.data.length === 1));
+      for (const x of rows) {
+        const hms = new Date(Date.parse(x.paid_at) + 9 * 3600e3).toISOString().slice(11, 19);
+        const u = await supabase.from('crm_payments').update({ paid_at: new Date(`${patch.registered_on}T${hms}+09:00`).toISOString() }).eq('id', x.id);
+        if (u.error) throw u.error;
+      }
+      clearCache();
+    }
   }
   let methodNote = '';
   if (method !== undefined && method !== null) {
