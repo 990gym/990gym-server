@@ -2405,9 +2405,10 @@ async function staffMeta() {
 const sortStaff = (list, order) => list.slice().sort((a, b) => { const x = order.indexOf(a.id), y = order.indexOf(b.id); return (x < 0 ? 1e9 : x) - (y < 0 ? 1e9 : y); });
 const roleColorsOf = (roles, colors) => Object.fromEntries(roles.map((r, i) => [r, ROLE_COLORS.includes(colors[r]) ? colors[r] : ROLE_COLORS[i % ROLE_COLORS.length]]));
 async function staffList() {
-  const [{ data, error }, roles, meta] = await Promise.all([supabase.from('crm_staff').select('id,name,role,active,phone').eq('active', true).order('created_at'), getRoles(), staffMeta()]);
+  const [{ data, error }, roles, meta, pins] = await Promise.all([supabase.from('crm_staff').select('id,name,role,active,phone').eq('active', true).order('created_at'), getRoles(), staffMeta(), settingObj(VIEW_PINS_KEY)]);
   if (error) throw error;
-  return [200, { staff: sortStaff(data, meta.order), roles, roleColors: roleColorsOf(roles, meta.colors), colorNames: ROLE_COLORS }];
+  const list = data.map((x) => (isViewRole(x.role) ? { ...x, view_pin: !!pins[x.id] } : x)); // 프리 트레이너: 로그인 비밀번호를 정했는지
+  return [200, { staff: sortStaff(list, meta.order), roles, roleColors: roleColorsOf(roles, meta.colors), colorNames: ROLE_COLORS }];
 }
 async function staffOrder({ ids }) {
   if (!Array.isArray(ids) || ids.length > 100) return [400, { error: '순서가 맞지 않아요' }];
@@ -3662,19 +3663,78 @@ async function photoUpload({ id, image }) {
   return [200, { success: true, photo_url: await photoUrl(path) }];
 }
 
+// ---------- 프리 트레이너: 사람 탭만 보는 계정 (보기 전용) ----------
+// 직책에 '프리'가 들어간 직원 = 본인 폰 번호 + 대표가 정해 준 4자리 비밀번호로 로그인. 고치는 요청은 서버에서 막는다.
+// 직원에서 빼거나, 직책을 바꾸거나, 비밀번호를 새로 정하면 그 사람의 로그인은 바로 풀린다.
+const VIEW_PINS_KEY = 'view_pins', VIEW_FAIL_KEY = 'view_fail';
+const isViewRole = (r) => /프리/.test(r || '');
+const VIEW_OK = ['rev', 'viewMe', 'members', 'member', 'memberAttendance', 'inquiryList', 'ptBoard', 'lockerBoard', 'staffList', 'dashboard'];
+const vpHash = (pin) => { const salt = crypto.randomBytes(12).toString('base64url'); return `${salt}$${crypto.scryptSync(String(pin), salt, 32).toString('base64url')}`; };
+const vpMatch = (pin, h) => { const [salt, key] = String(h || '').split('$'); if (!salt || !key) return false; const a = crypto.scryptSync(String(pin), salt, 32), b = Buffer.from(key, 'base64url'); return a.length === b.length && crypto.timingSafeEqual(a, b); };
+const vpTag = (h) => crypto.createHash('sha256').update(String(h)).digest('base64url').slice(0, 12);
+async function settingObj(key) { const r = await supabase.from('crm_settings').select('value').eq('key', key).maybeSingle(); if (r.error) throw r.error; return r.data && r.data.value && typeof r.data.value === 'object' ? r.data.value : {}; }
+async function settingPut(key, value) { const { error } = await supabase.from('crm_settings').upsert({ key, value, updated_at: new Date().toISOString() }, { onConflict: 'key' }); if (error) throw error; }
+async function viewLogin({ phone, pin }) {
+  const d = String(phone || '').replace(/\D/g, ''), p = String(pin || '');
+  if (!/^010\d{8}$/.test(d) || !/^\d{4}$/.test(p)) return [400, { error: '폰 번호 11자리와 비밀번호 4자리를 넣어주세요' }];
+  const now = Date.now();
+  const fail = Object.fromEntries(Object.entries(await settingObj(VIEW_FAIL_KEY)).filter(([, v]) => v && now - v.at < 10 * 60000)); // 10분 지난 건 잊는다
+  if (fail[d] && fail[d].n >= 5) return [429, { error: '비밀번호를 여러 번 틀렸어요. 10분 뒤에 다시 해주세요' }];
+  const [st, pins] = await Promise.all([supabase.from('crm_staff').select('id,name,role,phone').eq('active', true), settingObj(VIEW_PINS_KEY)]);
+  if (st.error) throw st.error;
+  const s = (st.data || []).find((x) => isViewRole(x.role) && String(x.phone || '').replace(/\D/g, '') === d);
+  const h = s && pins[s.id];
+  if (!h || !vpMatch(p, h)) {
+    await settingPut(VIEW_FAIL_KEY, { ...fail, [d]: { n: (fail[d] ? fail[d].n : 0) + 1, at: now } });
+    await new Promise((r) => setTimeout(r, 800));
+    return [401, { error: '번호나 비밀번호가 맞지 않아요' }];
+  }
+  if (fail[d]) { delete fail[d]; await settingPut(VIEW_FAIL_KEY, fail); }
+  const t = await issueToken(supabase, { hours: 30 * 24, scope: `view|${s.id}|${vpTag(h)}` });
+  return [200, { ...t, view: { name: s.name, role: s.role } }];
+}
+// 대표·매니저 화면에서 프리 트레이너 비밀번호 정하기 (pin 비우면 로그인 막기)
+async function viewPinSet({ id, pin }) {
+  const st = await supabase.from('crm_staff').select('id,name,role,active').eq('id', String(id || '')).maybeSingle();
+  if (st.error) throw st.error;
+  if (!st.data || !st.data.active) return [404, { error: '직원을 찾지 못했어요' }];
+  if (!isViewRole(st.data.role)) return [400, { error: '직책이 프리 트레이너인 분만 정할 수 있어요' }];
+  const p = pin == null ? '' : String(pin);
+  if (p && !/^\d{4}$/.test(p)) return [400, { error: '비밀번호는 숫자 4자리로 해주세요' }];
+  const pins = await settingObj(VIEW_PINS_KEY);
+  if (p) pins[st.data.id] = vpHash(p); else delete pins[st.data.id];
+  await settingPut(VIEW_PINS_KEY, pins);
+  OK_TOKENS.clear();
+  return [200, { success: true, pin: !!p }];
+}
+
 // 로그인 확인은 같은 서버에서 1분 동안 기억 (매번 DB에 비밀번호를 다시 묻지 않게)
+// 돌려주는 값: null(로그인 안 됨) | { view: null }(전체) | { view: 직원 id, name }(프리 트레이너 보기 전용)
 const OK_TOKENS = new Map();
+const tokScope = (tk) => { try { return JSON.parse(Buffer.from(String(tk).split('.')[0], 'base64url').toString()).scope || null; } catch (e) { return null; } };
 async function tokenOk(tk) {
-  if (!tk) return false;
+  if (!tk) return null;
   const t = OK_TOKENS.get(tk);
-  if (t && Date.now() - t < 60000) return true;
-  const ok = await verifyToken(supabase, tk, { scopes: ['crm'] });
-  if (ok) { if (OK_TOKENS.size > 200) OK_TOKENS.clear(); OK_TOKENS.set(tk, Date.now()); }
-  return ok;
+  if (t && Date.now() - t.at < 60000) return t.who;
+  const sc = tokScope(tk);
+  let who = null;
+  if (typeof sc === 'string' && sc.startsWith('view|')) {
+    if (!(await verifyToken(supabase, tk, { scopes: [sc] }))) return null;
+    const [, sid, tag] = sc.split('|');
+    const [st, pins] = await Promise.all([supabase.from('crm_staff').select('id,name,role,active').eq('id', sid).maybeSingle(), settingObj(VIEW_PINS_KEY)]);
+    if (st.error) throw st.error;
+    if (!st.data || !st.data.active || !isViewRole(st.data.role) || !pins[sid] || vpTag(pins[sid]) !== tag) return null;
+    who = { view: sid, name: st.data.name };
+  } else {
+    if (!(await verifyToken(supabase, tk, { scopes: ['crm'] }))) return null;
+    who = { view: null };
+  }
+  if (OK_TOKENS.size > 200) OK_TOKENS.clear(); OK_TOKENS.set(tk, { at: Date.now(), who });
+  return who;
 }
 
 const ACTIONS = { rev, subAttend, subAttendStats, subPhotos, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
-  taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
+  taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, viewPinSet, viewMe: async () => [200, {}], taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 // ---------- 다른 기기에도 바로 보이게: '마지막으로 바뀐 시각' ----------
 // 회원·이용권·출석·락커·할 일처럼 화면에 보이는 것이 바뀌는 요청이 끝나면 바뀐 시각을 DB에 한 줄 남긴다.
@@ -3693,7 +3753,7 @@ async function rev() {
   seeRev(t);
   return [200, { t }];
 }
-const WRITES = ['checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
+const WRITES = ['viewPinSet', 'checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
 
 export default async function handler(req, res) {
   cors(req, res);
@@ -3720,6 +3780,10 @@ export default async function handler(req, res) {
       return res.status(200).json(await issueToken(supabase, params.remember ? { hours: 30 * 24, scope: 'crm' } : {}));
     } catch (e) { console.error('login', e); return res.status(500).json({ error: '서버 오류' }); }
   }
+  // 프리 트레이너 로그인 (폰 번호 + 4자리)
+  if (params.action === 'viewLogin') {
+    try { const [code, body] = await viewLogin(params); return res.status(code).json(body); } catch (e) { console.error('viewLogin', e); return res.status(500).json({ error: '서버 오류' }); }
+  }
   if (params.action === 'cron') {
     try { const [code, body] = await cronRun(params); if (code === 200 && params.job === 'nightly') { clearCache(); await bumpRev(Date.now()); } /* 자정에 단계·상태가 바뀌면 켜 둔 화면도 새로 */ return res.status(code).json(body); } catch (e) { console.error('cron', params.job, e); return res.status(500).json({ error: '서버 오류' }); }
   }
@@ -3737,11 +3801,20 @@ export default async function handler(req, res) {
   // 입실 태블릿은 열쇠를 본문(_k)에 담아 보낸다 → 브라우저의 사전 확인(OPTIONS) 왕복이 없어서 빠르다
   const tk = bearer(req) || (KIOSK_OK.includes(params.action) && typeof params._k === 'string' ? params._k : null);
   const kiosk = KIOSK_OK.includes(params.action) && await isKioskAny(tk);
-  if (!kiosk && !(await tokenOk(tk))) return res.status(401).json({ error: '로그인이 필요해요' });
+  const who = kiosk ? { view: null } : await tokenOk(tk);
+  if (!who) return res.status(401).json({ error: '로그인이 필요해요' });
+  // 프리 트레이너(보기 전용): 사람 탭에서 보는 요청만. 고치는 요청·매출은 막는다
+  if (who.view && !VIEW_OK.includes(params.action)) return res.status(403).json({ error: '보기 전용 계정이라 고칠 수 없어요' });
+  if (params.action === 'viewMe') return res.status(200).json({ view: !!who.view, name: who.name || null });
   try {
     const t0 = Date.now();
     if (params.rev) seeRev(params.rev); // 화면이 알고 있는 '바뀐 시각'이 더 새로우면, 기억해 둔 목록을 비우고 새로 읽는다
-    const [code, body] = await fn(params);
+    let [code, body] = await fn(params);
+    if (who.view && code === 200 && body && typeof body === 'object') {
+      if (params.action === 'dashboard') body = { ...body, sales: null, workMissing: [] }; // 매출 합계·직원 근무는 빼고 보낸다
+      if (params.action === 'lockerBoard' && Array.isArray(body.lockers)) body = { ...body, lockers: body.lockers.map(({ code, code_at, ...x }) => x) }; // 락커 비밀번호는 빼고
+      if (params.action === 'staffList' && Array.isArray(body.staff)) body = { ...body, staff: body.staff.map(({ phone, view_pin, ...x }) => x) }; // 직원 폰 번호는 빼고
+    }
     if (params.action !== 'rev') console.log(`[시간] ${params.action} ${Date.now() - t0}ms`); // 어느 화면이 느린지 기록에서 본다
     // 바뀌는 요청이 잘 끝났으면 바뀐 시각을 남긴다 (노션 가져오기는 실제로 가져왔을 때만). 서울 서버는 대답을 먼저 보내고 뒤에서 남긴다.
     const changed = code === 200 && (CHANGES.has(params.action) || (params.action === 'notionSync' && body && body.connected && !body.skipped));
