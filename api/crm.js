@@ -2648,11 +2648,11 @@ async function withListExtras(rows, today, pre) {
 }
 function listExtras(rows, today, ps0, at, ptPays) {
   const firsts = ps0, ps = ps0.map((d) => d.filter((p) => p.status !== '환불'));
-  const passName = {}, ptName = {}, visits = {}, regOn = {};
+  const passName = {}, ptName = {}, ptLive = {}, visits = {}, regOn = {};
   firsts.forEach((d) => d.forEach((p) => { if (p.registered_on && p.registered_on <= today && (!regOn[p.member_id] || p.registered_on < regOn[p.member_id])) regOn[p.member_id] = p.registered_on; }));
   ps.forEach((d) => { d.forEach((p) => {
     const g = salesGroup(p.product_name, p.category);
-    if (g === 'PT') { if (!ptName[p.member_id] || ACTIVE_ST.includes(p.status)) ptName[p.member_id] = p.product_name; return; }
+    if (g === 'PT') { if (ACTIVE_ST.includes(p.status)) ptLive[p.member_id] = true; if (!ptName[p.member_id] || ACTIVE_ST.includes(p.status)) ptName[p.member_id] = p.product_name; return; }
     if (!ACTIVE_ST.includes(p.status)) return;
     if (!passName[p.member_id] || String(p.ends_on) > String(passName[p.member_id].ends_on)) passName[p.member_id] = p;
   }); });
@@ -2660,7 +2660,7 @@ function listExtras(rows, today, ps0, at, ptPays) {
   ptPays.forEach((d) => d.forEach((p) => { if (!ptName[p.member_id]) ptName[p.member_id] = 'PT'; }));
   const backOn = backOnMap(ps0, today);
   const subName = (m) => (m.sub_plan && (m.sub === '구독 중' || m.sub === '쉬어가기' || (m.sub_end && m.sub_end >= today)) ? `${m.sub_plan} 구독권` : null);
-  return rows.map((m) => ({ ...m, pass_name: subName(m) || (passName[m.id] ? passName[m.id].product_name : null), pt_name: ptName[m.id] || (hasPtTag(m) ? 'PT' : null), month_visits: visits[m.id] || 0, registered_on: [regOn[m.id], m.first_started_on].filter(Boolean).sort()[0] || null, back_on: null })).map((m) => withBack(m, backOn[m.id], today));
+  return rows.map((m) => ({ ...m, pass_name: subName(m) || (passName[m.id] ? passName[m.id].product_name : null), pt_name: ptName[m.id] || (hasPtTag(m) ? 'PT' : null), pt_live: !!ptLive[m.id], month_visits: visits[m.id] || 0, registered_on: [regOn[m.id], m.first_started_on].filter(Boolean).sort()[0] || null, back_on: null })).map((m) => withBack(m, backOn[m.id], today));
 }
 // 회원 목록의 이용권 묶음: 구독 → GX(VIP·줌바·스피닝·요가 포함) → PT 포함 → 헬스(일반)
 const SEGS = ['헬스', 'GX', 'PT', '구독'];
@@ -2669,7 +2669,7 @@ function segOf(m, k) {
   const n = String(m.pass_name || m.usage_tag || ''), sub = m.sub === '구독 중' || m.sub === '쉬어가기' || /구독/.test(n);
   if (k === '구독') return sub;
   if (k === 'GX') return !sub && GX_RE.test(n);
-  if (k === 'PT') return !!m.pt_name || PT_RE.test(n);
+  if (k === 'PT') return !!m.pt_live; // 지금 쓰고 있는 PT 이용권이 있는 회원
   if (k === '헬스') return !sub && !GX_RE.test(n) && !(PT_RE.test(n) && !/헬스/.test(n));
   return true;
 }
