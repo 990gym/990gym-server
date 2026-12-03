@@ -2669,7 +2669,7 @@ function segOf(m, k) {
   const n = String(m.pass_name || m.usage_tag || ''), sub = m.sub === '구독 중' || m.sub === '쉬어가기' || /구독/.test(n);
   if (k === '구독') return sub;
   if (k === 'GX') return !sub && GX_RE.test(n);
-  if (k === 'PT') return !!m.pt_live; // 지금 쓰고 있는 PT 이용권이 있는 회원
+  if (k === 'PT') return !!m.pt_name || PT_RE.test(n); // PT를 한 번이라도 한 회원 (목록의 '+PT'와 같은 기준)
   if (k === '헬스') return !sub && !GX_RE.test(n) && !(PT_RE.test(n) && !/헬스/.test(n));
   return true;
 }
