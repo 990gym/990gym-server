@@ -2662,7 +2662,18 @@ function listExtras(rows, today, ps0, at, ptPays) {
   const subName = (m) => (m.sub_plan && (m.sub === '구독 중' || m.sub === '쉬어가기' || (m.sub_end && m.sub_end >= today)) ? `${m.sub_plan} 구독권` : null);
   return rows.map((m) => ({ ...m, pass_name: subName(m) || (passName[m.id] ? passName[m.id].product_name : null), pt_name: ptName[m.id] || (hasPtTag(m) ? 'PT' : null), month_visits: visits[m.id] || 0, registered_on: [regOn[m.id], m.first_started_on].filter(Boolean).sort()[0] || null, back_on: null })).map((m) => withBack(m, backOn[m.id], today));
 }
-async function members({ q = '', stage = '', limit = 60, offset = 0, sort = '', dir = '' }) {
+// 회원 목록의 이용권 묶음: 구독 → GX(VIP·줌바·스피닝·요가 포함) → PT 포함 → 헬스(일반)
+const SEGS = ['헬스', 'GX', 'PT', '구독'];
+const GX_RE = /GX|V\.?I\.?P|줌바|스피닝|요가|필라|올엑|올액/i, PT_RE = /PT|피티/i;
+function segOf(m, k) {
+  const n = String(m.pass_name || m.usage_tag || ''), sub = m.sub === '구독 중' || m.sub === '쉬어가기' || /구독/.test(n);
+  if (k === '구독') return sub;
+  if (k === 'GX') return !sub && GX_RE.test(n);
+  if (k === 'PT') return !!m.pt_name || PT_RE.test(n);
+  if (k === '헬스') return !sub && !GX_RE.test(n) && !(PT_RE.test(n) && !/헬스/.test(n));
+  return true;
+}
+async function members({ q = '', stage = '', seg = '', limit = 60, offset = 0, sort = '', dir = '' }) {
   const today = todayKST();
   const term = String(q).trim().slice(0, 30);
   // 기본: 유효 회원은 최근 등록한 순, 만료·이탈은 최근 만료 순
@@ -2682,7 +2693,7 @@ async function members({ q = '', stage = '', limit = 60, offset = 0, sort = '', 
   query = query.order(DB_SORT[key] || 'ends_on', { ascending: key === 'last' ? !asc : asc, nullsFirst: false });
   // 단계는 오늘 기준으로 다시 계산하므로 유효 회원은 전부 받아서 거르고 정렬한다 (최대 수백 명)
   const big = !term && stage !== '만료·이탈';
-  let rows, counts = null, count = null;
+  let rows, counts = null, count = null, segCounts = null;
   if (big) {
     // 유효 회원 전체(+이용권·출석)는 1분 동안 기억해 두고, 단계 칩·정렬을 바꿀 때는 다시 안 읽는다
     const base = await memo('members_big', 60000, async () => {
@@ -2719,6 +2730,9 @@ async function members({ q = '', stage = '', limit = 60, offset = 0, sort = '', 
     else if (stage === '유지') rows = live.filter((m) => m.stage === '정착' || m.stage === '미출석'); // 숫자 > 고객 흐름의 '유지' 칸과 같은 사람들
     else if (stage) rows = live.filter((m) => m.stage === stage);
     else rows = live;
+    // 이용권 종류 묶음 (단계와 같이 걸 수 있다): 헬스 · GX · PT 포함 · 구독
+    segCounts = { '': rows.length }; SEGS.forEach((k) => { segCounts[k] = rows.filter((m) => segOf(m, k)).length; });
+    if (SEGS.includes(seg)) rows = rows.filter((m) => segOf(m, seg));
   } else {
     const [r, subs, trialSet] = await Promise.all([query.range(offset, offset + Math.min(limit, 100) - 1), subsMap(), trialOnlySet()]);
     if (r.error) throw r.error;
@@ -2747,7 +2761,7 @@ async function members({ q = '', stage = '', limit = 60, offset = 0, sort = '', 
       }
     }
   } catch (e) { console.error('members photos', e.message); }
-  return [200, { members: out, total: big ? rows.length : count, counts, sort: key, dir: asc ? 'asc' : 'desc' }];
+  return [200, { members: out, total: big ? rows.length : count, counts, segCounts, sort: key, dir: asc ? 'asc' : 'desc' }];
 }
 
 // ---------- 회원 상세 ----------
@@ -3004,14 +3018,17 @@ function parseBirth(v) {
   return iso;
 }
 // 사람 카드에서 생년월일·성별 고치기
-async function memberInfo({ id, birth, gender, staff }) {
+async function memberInfo({ id, birth, gender, trainer, staff }) {
   if (!id) return [400, { error: '필수 정보 누락' }];
   const patch = {};
+  // 담당 직원: 회원 창 드롭다운에서 고른다 (빈 값 = 담당 없음)
+  if (trainer !== undefined) patch.trainer = trainer ? String(trainer).trim().slice(0, 20) || null : null;
   if (birth !== undefined) { const bd = parseBirth(birth); if (bd === false) return [400, { error: '생년월일은 6자리로 적어주세요 (예: 900315)' }]; patch.birth = bd; }
   if (gender !== undefined) patch.gender = GENDER[gender] || null;
   if (!Object.keys(patch).length) return [400, { error: '바꿀 내용이 없어요' }];
   const { error } = await supabase.from('crm_members').update(patch).eq('id', id);
   if (error) throw error;
+  if (trainer !== undefined) { console.log('memberInfo trainer', id, patch.trainer, staff || ''); clearCache(); }
   return member({ id });
 }
 // 이력 한 줄 지우기: 잘못 남긴 메모·연락 기록만. 등록·결제·환불·홀딩 같은 기록은 매출·이용권과 어긋나지 않게 여기서 못 지운다
