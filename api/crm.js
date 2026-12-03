@@ -323,15 +323,18 @@ function backOnMap(passLists, today) {
   Object.entries(chain).forEach(([id, l]) => {
     l.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
     let end = l[0][1];
-    for (let i = 1; i < l.length; i++) { if (daysBetween(end, l[i][0]) > 14) out[id] = l[i][0]; if (l[i][1] > end) end = l[i][1]; }
+    for (let i = 1; i < l.length; i++) { const gap = daysBetween(end, l[i][0]); if (gap > 14) out[id] = { on: l[i][0], gap }; if (l[i][1] > end) end = l[i][1]; }
   });
   return out;
 }
 // 복귀하고 2주 동안은 예전 출석 기록 때문에 '미출석'으로 보이지 않게 한다 (새로 온 회원과 같은 규칙). 대신 복귀 안부 할 일이 챙긴다.
+// 3개월(90일) 넘게 쉬다 돌아온 분은 처음 온 분처럼 4주 동안 '신규'로 본다 (NEW 표시·신규 인원). 매출장 구분(재등록·복귀)은 그대로
+const BACK_NEW_GAP = 90;
 function withBack(m, back, today) {
   if (!back) return m;
-  const s = daysBetween(back, today);
-  return { ...m, back_on: back, ...(s >= 0 && s < 14 && m.stage === '미출석' ? { stage: '정착' } : {}) };
+  const on = back.on || back, gap = back.gap || null, s = daysBetween(on, today);
+  const asNew = gap != null && gap >= BACK_NEW_GAP && s >= 0 && s <= 28 && ['정착', '미출석', '신규'].includes(m.stage);
+  return { ...m, back_on: on, back_gap: gap, back_new: asNew, ...(asNew ? { stage: '신규' } : s >= 0 && s < 14 && m.stage === '미출석' ? { stage: '정착' } : {}) };
 }
 
 // ---------- 오늘 할 일 ----------
@@ -352,7 +355,7 @@ function buildTasks(all, today, inGym, passByMember) {
         action: cancel ? '쉬어가기 안내' : d <= 7 ? '재등록 직접 안내' : '재등록 안내 문자', group: d <= 3 ? '지금 바로' : d <= 7 ? '오늘 안에' : '이번 주 안에' });
     } else if (m.back_on && !m.holding && m.stage !== '만료·이탈' && daysBetween(m.back_on, today) >= 0 && daysBetween(m.back_on, today) <= 13) {
       const s = daysBetween(m.back_on, today), came = !!m.last_attended_on && m.last_attended_on >= m.back_on;
-      if (s >= 3 && (!came || m.days_absent >= 5)) out.push({ ...base, key: `back:${m.id}:${m.back_on}`, kind: '신규', stage: m.stage, tag: '복귀',
+      if (s >= 3 && (!came || m.days_absent >= 5)) out.push({ ...base, key: `back:${m.id}:${m.back_on}`, kind: '신규', stage: m.stage, tag: m.back_new ? '복귀 · 신규' : '복귀',
         title: came ? `복귀 ${s}일째인데 ${m.days_absent}일째 안 오세요` : `복귀 ${s}일째, 아직 안 오셨어요`, sub: [prod(m), came ? lastTxt(m) : '복귀 후 방문 없음'], action: came ? '안부 문자' : '방문 날짜 잡기', group: '오늘 안에' });
     } else if (m.stage === '미출석' && !m.holding) {
       const a = m.days_absent;
