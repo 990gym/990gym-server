@@ -497,6 +497,20 @@ async function dashboardRaw() {
     tasks.push({ key: `locke:${m.id}:${x.ends_on}`, member_id: m.id, name: m.name, phone: m.phone, in_gym: inGym[m.id] || null, kind: '락커', stage: m.stage, tag: `${x.locker_no}번 락커 · ${d === 0 ? '오늘 끝' : `D-${d}`}`,
       title: d === 0 ? '락커가 오늘 끝나요' : `락커가 ${d}일 뒤 끝나요`, sub: [`${x.locker_no}번 락커`, `${+x.ends_on.slice(5, 7)}.${+x.ends_on.slice(8)} 만료`], action: '락커 연장 안내 문자', group: '이번 주 안에' });
   });
+  // 홀딩이 끝나기 3일 전부터: 다시 오시는 날을 미리 안내 (같은 회원의 여러 이용권 홀딩은 한 줄로)
+  {
+    const hs = await supabase.from('crm_holds').select('pass_id,ends_on').gte('ends_on', today).lte('ends_on', addDaysYMD(today, 3));
+    if (hs.error) throw hs.error;
+    const pid = Object.fromEntries(allPasses.map((p) => [p.id, p])), seen = new Set(), md = (x) => `${+x.slice(5, 7)}.${+x.slice(8)}`;
+    (hs.data || []).sort((a, b) => a.ends_on.localeCompare(b.ends_on)).forEach((h) => {
+      const p = pid[h.pass_id]; if (!p || p.status === '무효') return;
+      const m = byId[p.member_id]; if (!m || seen.has(m.id)) return; seen.add(m.id);
+      const d = daysBetween(today, h.ends_on);
+      tasks.push({ key: `holde:${m.id}:${h.ends_on}`, member_id: m.id, name: m.name, phone: m.phone, in_gym: inGym[m.id] || null, kind: '홀딩', stage: m.stage, ends_on: h.ends_on,
+        tag: d === 0 ? '홀딩 오늘 끝' : `홀딩 D-${d}`, title: d === 0 ? '홀딩이 오늘 끝나요' : `홀딩이 ${d}일 뒤 끝나요`,
+        sub: [`${md(addDaysYMD(h.ends_on, 1))}부터 다시 이용`, passName[m.id] || p.product_name], action: '복귀 안내 문자', group: '지금 바로' }); // 3일 안에 끝나는 일이라 '지금' 칸 (재등록 D-3과 같은 기준)
+    });
+  }
   // 기간 락커가 끝났는데 아직 정리(비우기·비밀번호 변경) 안 한 락커: 정리하거나 회수할 때까지 계속 띄운다 (락커판의 '만료'와 같은 기준)
   const lx = await supabase.from('crm_locker_assignments').select('locker_no,member_id,ends_on,lock_code_changed_at').eq('status', '만료').eq('billing', '기간 결제').lt('ends_on', today).order('ends_on', { ascending: false });
   const lxSeen = new Set();
@@ -1217,6 +1231,7 @@ const SMS_DEFAULT = [
   { key: 'inq', title: '문의 리턴', body: '{이름}님, 990짐이에요. 지난번 문의 주셔서 감사해요. 궁금한 점 있으시면 편하게 물어봐 주세요.' },
   { key: 'back', title: '복귀 · 다시 오신 분', body: '{이름}님, 990짐이에요. 다시 등록해 주셔서 감사해요. 아직 못 뵌 것 같아 연락드려요. 편한 날 오시면 반갑게 인사드릴게요.' },
   { key: 'lock_soon', title: '락커 만료 예정', body: '{이름}님, 990짐이에요. 락커 이용 기간이 곧 끝나요. 계속 쓰시려면 인포에서 연장 도와드릴게요.' },
+  { key: 'hold', title: '홀딩 끝나기 전 안내', body: '{이름}님, 990짐이에요. 홀딩이 {끝나는날}까지라 다음 날부터 다시 이용하실 수 있어요. 오시는 날 반갑게 맞을게요!' },
   { key: 'lock', title: '락커 기간 만료', body: '{이름}님, 990짐이에요. 락커 이용 기간이 끝났어요. 연장하시거나 짐을 비워 주시면 감사하겠어요.' },
 ];
 async function smsMap() {
@@ -1232,7 +1247,7 @@ async function smsTemplatesSave({ templates }) {
   if (error) throw error;
   return smsTemplates();
 }
-const smsKeyOf = (key, tag) => { const k = String(key).split(':')[0]; return k === 'exp' ? (/해지/.test(tag || '') ? 'cancel' : 'exp') : k === 'pay' ? 'pay' : /^abs/.test(k) ? 'abs' : k === 'nov' || k === 'new' ? 'new' : k === 'back' ? 'back' : k === 'lapse' ? 'lapse' : k === 'inq' ? 'inq' : k === 'locke' ? 'lock_soon' : /^lock/.test(k) ? 'lock' : 'rv_low'; };
+const smsKeyOf = (key, tag) => { const k = String(key).split(':')[0]; return k === 'exp' ? (/해지/.test(tag || '') ? 'cancel' : 'exp') : k === 'pay' ? 'pay' : /^abs/.test(k) ? 'abs' : k === 'nov' || k === 'new' ? 'new' : k === 'back' ? 'back' : k === 'lapse' ? 'lapse' : k === 'inq' ? 'inq' : k === 'locke' ? 'lock_soon' : k === 'holde' ? 'hold' : /^lock/.test(k) ? 'lock' : 'rv_low'; };
 
 // ---------- 오늘: 할 일은 한 줄 (제1원리) ----------
 // 원자 5개(고객·이용권·방문·결제·연락)에서 나온 '지금 해야 할 연락'만 남긴다.
@@ -1268,7 +1283,7 @@ async function todayQueue() {
     if (t.member_id && rv.has(t.member_id) && /^(exp|abs14|abs30|abs90|nov|new|back):/.test(t.key)) return; // 재등록 줄에서 이미 챙김
     items.push({ key: t.key, kind: t.kind, member_id: t.member_id, inquiry_id: t.inquiry_id || null, name: t.name, phone: t.phone, in_gym: t.in_gym,
       verb: t.in_gym ? 'meet' : /문자/.test(t.action) ? 'text' : 'call',
-      sms: smsKeyOf(t.key, t.tag), tag: t.tag, why: [t.title, ...(t.sub || []).slice(0, 1)].join(' · '), action: t.action, stake: null, due: t.in_gym ? 'now' : DUE_OF[t.group] || 'week',
+      sms: smsKeyOf(t.key, t.tag), ends_on: t.ends_on || null, tag: t.tag, why: [t.title, ...(t.sub || []).slice(0, 1)].join(' · '), action: t.action, stake: null, due: t.in_gym ? 'now' : DUE_OF[t.group] || 'week',
       done: !!t.done, done_by: t.done_by || null, done_at: t.done_at || null, result: t.done ? t.result || null : null });
   });
   items.sort((a, b) => (a.done - b.done) || (!!b.in_gym - !!a.in_gym) || DUE[a.due] - DUE[b.due] || (b.stake || 0) - (a.stake || 0) || String(a.name).localeCompare(String(b.name)));
