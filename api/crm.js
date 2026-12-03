@@ -3050,14 +3050,15 @@ async function memberInfo({ id, birth, gender, trainer, staff }) {
   return member({ id });
 }
 // 이력 한 줄 지우기: 잘못 남긴 메모·연락 기록만. 등록·결제·환불·홀딩 같은 기록은 매출·이용권과 어긋나지 않게 여기서 못 지운다
-const EVENT_DELETABLE = ['메모', '연락', '할 일', '입실', '락커'];
+// 이력 한 줄 지우기: 기록(로그)만 지워진다. 결제·이용권은 그대로. 환불 기록만 결제와 짝이라 못 지운다
+const EVENT_NO_DELETE = ['환불'];
 async function eventDelete({ id, member_id, staff }) {
   const eid = Number(id);
   if (!member_id || !Number.isInteger(eid) || eid <= 0) return [400, { error: '필수 정보 누락' }];
   const { data: ev, error } = await supabase.from('crm_events').select('id,member_id,kind').eq('id', eid).maybeSingle();
   if (error) throw error;
   if (!ev || ev.member_id !== member_id) return [404, { error: '이미 지워졌거나 없는 이력이에요' }];
-  if (!EVENT_DELETABLE.includes(ev.kind)) return [400, { error: `'${ev.kind}' 이력은 여기서 지울 수 없어요` }];
+  if (EVENT_NO_DELETE.includes(ev.kind)) return [400, { error: `'${ev.kind}' 이력은 여기서 지울 수 없어요` }];
   const del = await supabase.from('crm_events').delete().eq('id', eid).eq('member_id', member_id).select('id');
   if (del.error) throw del.error;
   console.log('eventDelete', eid, ev.kind, staff || '');
