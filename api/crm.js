@@ -3063,9 +3063,31 @@ function parseBirth(v) {
   return iso;
 }
 // 사람 카드에서 생년월일·성별 고치기
-async function memberInfo({ id, birth, gender, trainer, staff }) {
+async function memberInfo({ id, birth, gender, trainer, staff, name, phone, source }) {
   if (!id) return [400, { error: '필수 정보 누락' }];
-  const patch = {};
+  const patch = {}, log = [];
+  // 회원 창 '정보 수정': 이름·전화번호·오신 경로 (바뀐 것만 이력에 남긴다)
+  if (name !== undefined || phone !== undefined || source !== undefined) {
+    const cur = await supabase.from('crm_members').select('name,phone,source,checkin_code').eq('id', id).maybeSingle();
+    if (cur.error) throw cur.error;
+    if (!cur.data) return [404, { error: '회원을 찾지 못했어요' }];
+    const c = cur.data;
+    if (name !== undefined) { const n = String(name || '').trim().slice(0, 30); if (!n) return [400, { error: '이름을 적어주세요' }]; if (n !== c.name) { patch.name = n; log.push(`이름 ${c.name} → ${n}`); } }
+    if (phone !== undefined) {
+      const d = digitsOf(phone);
+      if (!/^01\d{8,9}$/.test(d)) return [400, { error: '전화번호를 다시 확인해주세요 (예: 010-1234-5678)' }];
+      if (d !== digitsOf(c.phone)) {
+        const f = fmtPhone(d);
+        const ex = await supabase.from('crm_members').select('id,name').in('phone', [f, d]).neq('id', id).limit(1);
+        if (ex.error) throw ex.error;
+        if ((ex.data || []).length) return [400, { error: `같은 번호를 쓰는 회원이 있어요 (${ex.data[0].name})` }];
+        patch.phone = f; log.push(`전화번호 ${c.phone || '없음'} → ${f}`);
+        // 입실 번호가 예전 번호 뒷 4자리였으면 새 번호 뒷 4자리로 같이 바꾼다 (따로 정한 번호면 그대로)
+        if (!c.checkin_code || c.checkin_code === digitsOf(c.phone).slice(-4)) patch.checkin_code = d.slice(-4);
+      }
+    }
+    if (source !== undefined) { const sv = String(source || '').trim().slice(0, 30) || null; if (sv !== (c.source || null)) { patch.source = sv; log.push(`오신 경로 → ${sv || '없음'}`); } }
+  }
   // 담당 직원: 회원 창 드롭다운에서 고른다 (빈 값 = 담당 없음)
   if (trainer !== undefined) patch.trainer = trainer ? String(trainer).trim().slice(0, 20) || null : null;
   if (birth !== undefined) { const bd = parseBirth(birth); if (bd === false) return [400, { error: '생년월일은 6자리로 적어주세요 (예: 900315)' }]; patch.birth = bd; }
@@ -3074,6 +3096,7 @@ async function memberInfo({ id, birth, gender, trainer, staff }) {
   const { error } = await supabase.from('crm_members').update(patch).eq('id', id);
   if (error) throw error;
   if (trainer !== undefined) { console.log('memberInfo trainer', id, patch.trainer, staff || ''); clearCache(); }
+  if (log.length) { clearCache(); await supabase.from('crm_events').insert({ member_id: id, kind: '정보 수정', body: log.join(' · ').slice(0, 500), staff_name: staff ? String(staff).slice(0, 20) : null }); }
   return member({ id });
 }
 // 이력 한 줄 지우기: 잘못 남긴 메모·연락 기록만. 등록·결제·환불·홀딩 같은 기록은 매출·이용권과 어긋나지 않게 여기서 못 지운다
