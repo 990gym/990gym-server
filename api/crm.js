@@ -2897,6 +2897,28 @@ async function holdEnd({ member_id, staff }) {
   clearCache();
   return member({ id: member_id });
 }
+// 홀딩 늘리기: 지금 잡힌 홀딩의 끝나는 날을 n일 미루고, 이용권(·락커) 끝나는 날도 같이 n일 미룬다
+async function holdAdd({ member_id, days, reason, locker, staff }) {
+  if (!member_id) return [400, { error: '필수 정보 누락' }];
+  const n = Math.round(Number(days));
+  if (!(n >= 1 && n <= 180)) return [400, { error: '늘릴 날은 1일부터 180일까지예요' }];
+  const C = await holdContext(member_id), who = staff ? String(staff).slice(0, 20) : null, why = reason ? String(reason).trim().slice(0, 100) : null;
+  const open = C.open.filter((h) => h.ends_on);
+  if (!open.length) return [400, { error: '늘릴 홀딩이 없어요. 홀딩을 새로 잡아주세요' }];
+  const h0 = open.slice().sort((a, b) => a.starts_on.localeCompare(b.starts_on))[0], to = addDaysYMD(h0.ends_on, n);
+  if (daysBetween(h0.starts_on, to) + 1 > 180) return [400, { error: `홀딩은 한 번에 180일까지예요 (지금 ${daysBetween(h0.starts_on, h0.ends_on) + 1}일)` }];
+  for (const h of open) {
+    const u = await supabase.from('crm_holds').update({ ends_on: addDaysYMD(h.ends_on, n), ...(why ? { reason: [h.reason, why].filter(Boolean).join(' / ').slice(0, 100) } : {}) }).eq('id', h.id); if (u.error) throw u.error;
+    const p = C.passes.find((x) => x.id === h.pass_id); if (!p || !p.ends_on) continue;
+    const up = await supabase.from('crm_passes').update({ ends_on: addDaysYMD(p.ends_on, n) }).eq('id', p.id); if (up.error) throw up.error;
+  }
+  const lks = locker ? C.lockers.filter((l) => l.ends_on) : [];
+  for (const l of lks) { const u = await supabase.from('crm_locker_assignments').update({ ends_on: addDaysYMD(l.ends_on, n) }).eq('id', l.id); if (u.error) throw u.error; }
+  await syncMemberEnd(member_id);
+  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `홀딩 늘리기 · +${n}일 (${mdK(h0.ends_on)} → ${mdK(to)}까지)${why ? ` · ${why}` : ''}${lks.length ? ' · 락커도 같이' : ''}`, staff_name: who });
+  clearCache();
+  return member({ id: member_id });
+}
 async function passExtend({ pass_id, days, reason, locker, staff }) {
   const n = Math.round(Number(days));
   if (!pass_id || !(n >= 1 && n <= 365)) return [400, { error: '연장은 1일부터 365일까지예요' }];
@@ -3771,14 +3793,14 @@ async function tokenOk(tk) {
   return who;
 }
 
-const ACTIONS = { rev, subAttend, subAttendStats, subPhotos, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { rev, subAttend, subAttendStats, subPhotos, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, holdAdd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, viewPinSet, viewMe: async () => [200, {}], taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 // ---------- 다른 기기에도 바로 보이게: '마지막으로 바뀐 시각' ----------
 // 회원·이용권·출석·락커·할 일처럼 화면에 보이는 것이 바뀌는 요청이 끝나면 바뀐 시각을 DB에 한 줄 남긴다.
 // 열려 있는 CRM 화면은 10초마다 이 시각만 가볍게 묻고(rev), 달라졌으면 보고 있던 화면을 조용히 다시 불러온다.
 // 서버 여러 대가 저마다 잠깐 기억해 둔 목록도, 더 새로운 시각을 보는 순간 비운다.
-const CHANGES = new Set(['contactUpdate', 'holdStart', 'holdEnd', 'passExtend', 'memberInfo', 'passRefund', 'crewPay', 'lockerReclaim', 'lockerPlace', 'lockerCode', 'lockerMove', 'memberMemo', 'attendAdd', 'attendRemove', 'eventDelete', 'eventEdit',
+const CHANGES = new Set(['contactUpdate', 'holdStart', 'holdEnd', 'holdAdd', 'passExtend', 'memberInfo', 'passRefund', 'crewPay', 'lockerReclaim', 'lockerPlace', 'lockerCode', 'lockerMove', 'memberMemo', 'attendAdd', 'attendRemove', 'eventDelete', 'eventEdit',
   'kioskRegister', 'checkin', 'photoUpload', 'staffPunch', 'staffAttendanceSave', 'taskDone', 'taskUndo', 'subLink', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'ptSession', 'ptAssign', 'ptSetLeft', 'passUpdate', 'paymentMethod', 'taskSnooze', 'register', 'registerUndo', 'subLocker']);
 let REV_SEEN = 0;
 function seeRev(t) { t = Number(t) || 0; if (t > REV_SEEN && t < Date.now() + 60000) { REV_SEEN = t; clearCache(); } }
