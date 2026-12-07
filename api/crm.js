@@ -3348,14 +3348,28 @@ async function lockerCode({ locker_no, code, staff }) {
   if (error) throw error;
   return [200, { ok: true, locker_no: no, code: c || null }];
 }
-async function lockerReclaim({ locker_no, staff, code }) {
+async function lockerReclaim({ locker_no, staff, code, early }) {
   const no = Number(locker_no);
   if (!Number.isInteger(no) || no <= 0) return [400, { error: '락커 번호가 없어요' }];
   // 락커 판과 같은 기준으로 본다: 판에서 '만료'로 보이는 락커만 회수할 수 있다
   const [, board] = await lockerBoard();
   const cell = board.lockers.find((l) => l.number === no);
   if (!cell || cell.state === '미배정' || cell.state === '고장') return [400, { error: `${no}번 락커는 이미 비어 있어요` }];
-  if (cell.state !== '만료') return [400, { error: `${no}번 락커는 아직 쓰는 중이라 회수할 수 없어요` }];
+  if (cell.state !== '만료' && !early) return [400, { error: `${no}번 락커는 아직 쓰는 중이라 회수할 수 없어요` }];
+  // 중도 회수: 기간이 남아 있어도 오늘로 끝낸다 (앞으로 이어질 '예정' 배정도 같이 푼다). 환불은 이용권에서 따로
+  if (cell.state !== '만료') {
+    const today = board.today, who = staff ? String(staff).slice(0, 20) : null;
+    const { data, error } = await supabase.from('crm_locker_assignments').select('id,member_id,status,starts_on,ends_on,billing').eq('locker_no', no).in('status', ['사용 중', '예정', '홀딩']);
+    if (error) throw error;
+    if (!data.length) return [400, { error: `${no}번 락커는 이미 비어 있어요` }];
+    const now = new Date().toISOString();
+    for (const a of data) { const u = await supabase.from('crm_locker_assignments').update({ status: '해제', lock_code_changed_at: now, ...(a.ends_on && a.ends_on > today && (!a.starts_on || a.starts_on <= today) ? { ends_on: today } : {}) }).eq('id', a.id); if (u.error) throw u.error; }
+    if (code != null && String(code).trim()) await lockerCode({ locker_no: no, code, staff });
+    const left = data.map((a) => a.ends_on).filter(Boolean).sort().pop(), mid = data[0].member_id, sub = data.some((a) => a.billing === '구독 애드온');
+    if (mid) await supabase.from('crm_events').insert({ member_id: mid, kind: '락커', body: `${no}번 락커 중도 회수${left ? ` (${+left.slice(5, 7)}.${+left.slice(8)}까지 남아 있었음)` : ''}${sub ? ' · 월구독 락커 애드온은 따로 빼야 해요' : ''}`, staff_name: who });
+    clearCache();
+    return [200, { ok: true, locker_no: no, early: true, sub }];
+  }
   const { data, error } = await supabase.from('crm_locker_assignments').select('id,member_id,status,ends_on').eq('locker_no', no).in('status', ['사용 중', '만료']).lt('ends_on', board.today);
   if (error) throw error;
   if (!data.length) return [400, { error: `${no}번 락커는 이미 비어 있어요` }];
