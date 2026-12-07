@@ -2852,6 +2852,29 @@ async function holdContext(member_id) {
   const open = (hs.data || []).filter((h) => !h.ends_on || h.ends_on >= today); // 지금 쉬는 중이거나 앞으로 쉴 예정
   return { today, passes, lockers: lk.data || [], open };
 }
+// 바로 뒤에 붙은 다음 이용권(앞 이용권 끝난 다음 날 시작 · 아직 시작 전)을 같은 날수만큼 같이 옮긴다.
+// moves: [{ id, oldEnd, delta }] — 끝나는 날이 바뀐 이용권들. 줄줄이 붙어 있으면 계속 따라 옮긴다
+async function chainShift(C, moves) {
+  const done = new Set(moves.map((x) => x.id)), notes = [];
+  let q = moves.filter((x) => x.oldEnd && x.delta);
+  while (q.length) {
+    const next = [];
+    for (const mv of q) {
+      const s0 = addDaysYMD(mv.oldEnd, 1);
+      for (const p of C.passes) {
+        if (done.has(p.id) || p.status !== '예정' || !p.starts_on || p.starts_on !== s0 || p.starts_on <= C.today) continue;
+        done.add(p.id);
+        const ns = addDaysYMD(p.starts_on, mv.delta), ne = addDaysYMD(p.ends_on, mv.delta);
+        const u = await supabase.from('crm_passes').update({ starts_on: ns, ends_on: ne }).eq('id', p.id); if (u.error) throw u.error;
+        notes.push(`${p.product_name} ${mdK(p.starts_on)} → ${mdK(ns)} 시작`);
+        next.push({ id: p.id, oldEnd: p.ends_on, delta: mv.delta });
+        p.starts_on = ns; p.ends_on = ne;
+      }
+    }
+    q = next;
+  }
+  return notes.length ? ` · 다음 이용권도 같이: ${notes.join(', ')}` : '';
+}
 async function holdStart({ member_id, starts_on, days, reason, locker, staff }) {
   if (!member_id) return [400, { error: '필수 정보 누락' }];
   const n = Math.round(Number(days));
@@ -2861,17 +2884,21 @@ async function holdStart({ member_id, starts_on, days, reason, locker, staff }) 
   if (!C.passes.length) return [400, { error: '홀딩할 기간 이용권이 없어요 (월구독은 홈페이지에서 쉬어가기, PT는 만료가 없어요)' }];
   if (C.open.length) return [400, { error: '이미 홀딩이 잡혀 있어요. 먼저 풀고 다시 잡아주세요' }];
   const e0 = addDaysYMD(s0, n - 1), started = s0 <= today, who = staff ? String(staff).slice(0, 20) : null, why = reason ? String(reason).trim().slice(0, 100) : null;
-  for (const p of C.passes) {
+  const held = C.passes.filter((p) => !(p.status === '예정' && p.starts_on && p.starts_on > e0)); // 홀딩이 끝난 뒤에 시작하는 이용권은 홀딩할 게 없다
+  const moves = [];
+  for (const p of held) {
+    moves.push({ id: p.id, oldEnd: p.ends_on, delta: n });
     const ins = await supabase.from('crm_holds').insert({ pass_id: p.id, starts_on: s0, ends_on: e0, reason: why, staff_name: who });
     if (ins.error) throw ins.error;
     const up = await supabase.from('crm_passes').update({ ends_on: addDaysYMD(p.ends_on, n), ...(started && p.status === '사용 중' ? { status: '홀딩' } : {}) }).eq('id', p.id);
     if (up.error) throw up.error;
   }
+  const chainNote = await chainShift(C, moves);
   const withLocker = !!locker && C.lockers.length > 0;
   if (withLocker) for (const l of C.lockers) { const up = await supabase.from('crm_locker_assignments').update({ ends_on: l.ends_on ? addDaysYMD(l.ends_on, n) : l.ends_on, ...(started ? { status: '홀딩' } : {}) }).eq('id', l.id); if (up.error) throw up.error; }
   if (started) { const up = await supabase.from('crm_members').update({ holding: true }).eq('id', member_id); if (up.error) throw up.error; }
   await syncMemberEnd(member_id);
-  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `${mdK(s0)} ~ ${mdK(e0)} (${n}일)${why ? ` · ${why}` : ''}${withLocker ? ' · 락커도 같이' : ''} · 이용권 ${C.passes.length}개를 ${n}일 뒤로`, staff_name: who });
+  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `${mdK(s0)} ~ ${mdK(e0)} (${n}일)${why ? ` · ${why}` : ''}${withLocker ? ' · 락커도 같이' : ''} · 이용권 ${held.length}개를 ${n}일 뒤로${chainNote}`, staff_name: who });
   clearCache();
   return member({ id: member_id });
 }
@@ -2881,10 +2908,11 @@ async function holdEnd({ member_id, staff, auto }) {
   const C = await holdContext(member_id), today = C.today, who = staff ? String(staff).slice(0, 20) : null;
   const open = C.open.filter((h) => h.ends_on); // 끝나는 날이 없는 옛 홀딩은 날짜를 모르니 상태만 푼다
   if (!C.open.length && !C.passes.some((p) => p.status === '홀딩')) return [400, { error: '풀 홀딩이 없어요' }];
-  let back = 0;
+  let back = 0; const moves = [];
   for (const h of open) {
     const p = C.passes.find((x) => x.id === h.pass_id); if (!p) continue;
     const from = h.starts_on > today ? h.starts_on : today, unused = Math.max(0, daysBetween(from, h.ends_on) + 1); back = Math.max(back, unused);
+    if (unused) moves.push({ id: p.id, oldEnd: p.ends_on, delta: -unused });
     if (h.starts_on >= today) { const d = await supabase.from('crm_holds').delete().eq('id', h.id); if (d.error) throw d.error; }
     else { const u = await supabase.from('crm_holds').update({ ends_on: addDaysYMD(today, -1) }).eq('id', h.id); if (u.error) throw u.error; }
     p.ends_on = addDaysYMD(p.ends_on, -unused);
@@ -2892,8 +2920,9 @@ async function holdEnd({ member_id, staff, auto }) {
   for (const p of C.passes) { const u = await supabase.from('crm_passes').update({ ends_on: p.ends_on, ...(p.status === '홀딩' ? { status: p.starts_on && p.starts_on > today ? '예정' : '사용 중' } : {}) }).eq('id', p.id); if (u.error) throw u.error; }
   for (const l of C.lockers.filter((x) => x.status === '홀딩')) { const u = await supabase.from('crm_locker_assignments').update({ status: '사용 중', ends_on: l.ends_on && back ? addDaysYMD(l.ends_on, -back) : l.ends_on }).eq('id', l.id); if (u.error) throw u.error; }
   const um = await supabase.from('crm_members').update({ holding: false }).eq('id', member_id); if (um.error) throw um.error;
+  const chainNote = await chainShift(C, moves);
   await syncMemberEnd(member_id, { allowEarlier: true });
-  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `${auto ? '입실해서 자동으로 ' : ''}홀딩 풀기${back ? ` · 안 쓴 ${back}일은 끝나는 날에서 다시 당겼어요` : ''}`, staff_name: who });
+  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `${auto ? '입실해서 자동으로 ' : ''}홀딩 풀기${back ? ` · 안 쓴 ${back}일은 끝나는 날에서 다시 당겼어요` : ''}${chainNote}`, staff_name: who });
   clearCache();
   return member({ id: member_id });
 }
@@ -2913,18 +2942,20 @@ async function holdEdit({ member_id, starts_on, ends_on, reason, locker, staff }
   if (len1 > 180) return [400, { error: '홀딩은 한 번에 180일까지예요' }];
   const why = reason === undefined ? undefined : (String(reason || '').trim().slice(0, 100) || null);
   if (s1 === h0.starts_on && e1 === h0.ends_on && (why === undefined || why === (h0.reason || null))) return [400, { error: '바뀐 게 없어요' }];
-  const started = s1 <= today;
+  const started = s1 <= today, moves = [];
   for (const h of open) {
     const u = await supabase.from('crm_holds').update({ starts_on: s1, ends_on: e1, ...(why !== undefined ? { reason: why } : {}) }).eq('id', h.id); if (u.error) throw u.error;
     const p = C.passes.find((x) => x.id === h.pass_id); if (!p) continue;
     const st = started ? (p.status === '사용 중' ? '홀딩' : p.status) : (p.status === '홀딩' ? (p.starts_on && p.starts_on > today ? '예정' : '사용 중') : p.status);
     const up = await supabase.from('crm_passes').update({ ...(p.ends_on && delta ? { ends_on: addDaysYMD(p.ends_on, delta) } : {}), status: st }).eq('id', p.id); if (up.error) throw up.error;
+    if (p.ends_on && delta) moves.push({ id: p.id, oldEnd: p.ends_on, delta });
   }
+  const chainNote = await chainShift(C, moves);
   const lks = locker ? C.lockers.filter((l) => l.ends_on) : C.lockers.filter((l) => l.status === '홀딩' && l.ends_on);
   for (const l of lks) { const u = await supabase.from('crm_locker_assignments').update({ ...(delta ? { ends_on: addDaysYMD(l.ends_on, delta) } : {}), status: started ? '홀딩' : '사용 중' }).eq('id', l.id); if (u.error) throw u.error; }
   const um = await supabase.from('crm_members').update({ holding: started }).eq('id', member_id); if (um.error) throw um.error;
   await syncMemberEnd(member_id, { allowEarlier: true });
-  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `홀딩 수정 · ${mdK(h0.starts_on)} ~ ${mdK(h0.ends_on)} (${len0}일) → ${mdK(s1)} ~ ${mdK(e1)} (${len1}일)${delta ? ` · 끝나는 날 ${delta > 0 ? '+' : ''}${delta}일` : ''}${why !== undefined && why !== (h0.reason || null) ? ` · 사유: ${why || '없음'}` : ''}`, staff_name: who });
+  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `홀딩 수정 · ${mdK(h0.starts_on)} ~ ${mdK(h0.ends_on)} (${len0}일) → ${mdK(s1)} ~ ${mdK(e1)} (${len1}일)${delta ? ` · 끝나는 날 ${delta > 0 ? '+' : ''}${delta}일` : ''}${why !== undefined && why !== (h0.reason || null) ? ` · 사유: ${why || '없음'}` : ''}${chainNote}`, staff_name: who });
   clearCache();
   return member({ id: member_id });
 }
@@ -2938,15 +2969,18 @@ async function holdAdd({ member_id, days, reason, locker, staff }) {
   if (!open.length) return [400, { error: '늘릴 홀딩이 없어요. 홀딩을 새로 잡아주세요' }];
   const h0 = open.slice().sort((a, b) => a.starts_on.localeCompare(b.starts_on))[0], to = addDaysYMD(h0.ends_on, n);
   if (daysBetween(h0.starts_on, to) + 1 > 180) return [400, { error: `홀딩은 한 번에 180일까지예요 (지금 ${daysBetween(h0.starts_on, h0.ends_on) + 1}일)` }];
+  const moves = [];
   for (const h of open) {
     const u = await supabase.from('crm_holds').update({ ends_on: addDaysYMD(h.ends_on, n), ...(why ? { reason: [h.reason, why].filter(Boolean).join(' / ').slice(0, 100) } : {}) }).eq('id', h.id); if (u.error) throw u.error;
     const p = C.passes.find((x) => x.id === h.pass_id); if (!p || !p.ends_on) continue;
     const up = await supabase.from('crm_passes').update({ ends_on: addDaysYMD(p.ends_on, n) }).eq('id', p.id); if (up.error) throw up.error;
+    moves.push({ id: p.id, oldEnd: p.ends_on, delta: n });
   }
+  const chainNote = await chainShift(C, moves);
   const lks = locker ? C.lockers.filter((l) => l.ends_on) : [];
   for (const l of lks) { const u = await supabase.from('crm_locker_assignments').update({ ends_on: addDaysYMD(l.ends_on, n) }).eq('id', l.id); if (u.error) throw u.error; }
   await syncMemberEnd(member_id);
-  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `홀딩 늘리기 · +${n}일 (${mdK(h0.ends_on)} → ${mdK(to)}까지)${why ? ` · ${why}` : ''}${lks.length ? ' · 락커도 같이' : ''}`, staff_name: who });
+  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `홀딩 늘리기 · +${n}일 (${mdK(h0.ends_on)} → ${mdK(to)}까지)${why ? ` · ${why}` : ''}${lks.length ? ' · 락커도 같이' : ''}${chainNote}`, staff_name: who });
   clearCache();
   return member({ id: member_id });
 }
@@ -2959,10 +2993,11 @@ async function passExtend({ pass_id, days, reason, locker, staff }) {
   if (!p || !HOLDABLE(p)) return [400, { error: '연장할 수 있는 기간 이용권이 아니에요' }];
   const to = addDaysYMD(p.ends_on, n), who = staff ? String(staff).slice(0, 20) : null, why = reason ? String(reason).trim().slice(0, 100) : null;
   const up = await supabase.from('crm_passes').update({ ends_on: to }).eq('id', p.id); if (up.error) throw up.error;
+  const chainNote = await chainShift(await holdContext(p.member_id), [{ id: p.id, oldEnd: p.ends_on, delta: n }]);
   let lockNote = '';
   if (locker) { const C = await holdContext(p.member_id); for (const l of C.lockers.filter((x) => x.ends_on)) { const u = await supabase.from('crm_locker_assignments').update({ ends_on: addDaysYMD(l.ends_on, n) }).eq('id', l.id); if (u.error) throw u.error; lockNote = ' · 락커도 같이'; } }
   await syncMemberEnd(p.member_id);
-  await supabase.from('crm_events').insert({ member_id: p.member_id, kind: '기간 연장', body: `${p.product_name} · +${n}일 (${mdK(p.ends_on)} → ${mdK(to)})${why ? ` · ${why}` : ''}${lockNote}`, staff_name: who });
+  await supabase.from('crm_events').insert({ member_id: p.member_id, kind: '기간 연장', body: `${p.product_name} · +${n}일 (${mdK(p.ends_on)} → ${mdK(to)})${why ? ` · ${why}` : ''}${lockNote}${chainNote}`, staff_name: who });
   clearCache();
   return member({ id: p.member_id });
 }
