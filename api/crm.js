@@ -3588,19 +3588,22 @@ async function pushPeople() {
   const { data, error } = await supabase.from('crm_staff').select('name,role').eq('active', true);
   if (error) throw error;
   const leads = new Set(data.filter((x) => isLeadRole(x.role)).map((x) => x.name));
-  return { active: new Set([...data.map((x) => x.name), CENTER_PHONE]), leads, punch: new Set([...leads, CENTER_PHONE]) };
+  return { active: new Set([...data.map((x) => x.name), CENTER_PHONE]), leads, punch: new Set([...leads, CENTER_PHONE]), view: new Set(data.filter((x) => isViewRole(x.role)).map((x) => x.name)) };
 }
 // 알림은 서울 서버에서는 대답을 먼저 돌려주고 뒤에서 보낸다 (태블릿이 기다리지 않게). 미국 서버에서는 보낸 뒤 대답.
 const later = (p) => { const E = globalThis.EdgeRuntime; if (E && typeof E.waitUntil === 'function') { E.waitUntil(Promise.resolve(p).catch(() => {})); return Promise.resolve(); } return p; };
 // 알림 보내기: 등록된 폰 전부 (한 곳만 고르면 only). 2초 넘게 안 기다린다. 없어진 폰은 지운다.
-async function pushSend(msg, only) {
+// 담당 이름 비교용: '진우쌤', '박진우 T' 같은 표기 차이를 없앤다
+const trKey = (s) => String(s || '').replace(/\s|쌤|선생님|트레이너|T$/g, '').trim();
+// trainers: 입실 알림일 때 이 회원 담당 이름들. 프리 트레이너 폰은 여기에 들어 있을 때만 받는다 (다른 알림은 안 받는다)
+async function pushSend(msg, only, trainers) {
   try {
     const [{ default: webpush }, v, subs] = await Promise.all([
       import('web-push'), vapid(),
       only ? Promise.resolve({ data: [only] }) : supabase.from('crm_push_subs').select('endpoint,p256dh,auth,staff_name'),
     ]);
     let list = (subs.data || []).filter((x) => x && x.endpoint);
-    if (!only) { const pp = await pushPeople(); list = list.filter((x) => !x.staff_name || pp.active.has(x.staff_name)); } // 명단에서 빠진 직원 폰은 안 보냄
+    if (!only) { const pp = await pushPeople(); list = list.filter((x) => !x.staff_name || (pp.active.has(x.staff_name) && (!pp.view.has(x.staff_name) || (trainers && [...trainers].some((t) => { const k = trKey(x.staff_name); return t && (k === t || (t.length >= 2 && k.length >= 2 && (k.endsWith(t) || t.endsWith(k)))); }))))); } // 명단에서 빠진 직원 폰은 안 보냄
     if (!list.length) return 0;
     const body = JSON.stringify(msg);
     const opt = { vapidDetails: { subject: 'https://the990.co.kr', publicKey: v.publicKey, privateKey: v.privateKey }, TTL: 3600, timeout: 2000 };
@@ -3638,7 +3641,7 @@ function checkinMessage(name, r) {
 async function checkin({ id }) {
   if (!id) return [400, { error: '필수 정보 누락' }];
   const today = todayKST();
-  const { data: m, error } = await supabase.from('crm_members').select('id,name,phone,stage,holding,ends_on,first_started_on,last_attended_on,total_visits,photo_path,subscriber_id').eq('id', id).maybeSingle();
+  const { data: m, error } = await supabase.from('crm_members').select('id,name,phone,stage,holding,ends_on,first_started_on,last_attended_on,total_visits,photo_path,subscriber_id,trainer').eq('id', id).maybeSingle();
   if (error) throw error;
   if (!m) return [404, { error: '회원을 찾을 수 없어요' }];
   // 홀딩 중인 회원이 입실하면 홀딩을 풀고(안 쓴 날은 끝나는 날에서 당김) 그대로 입실시킨다
@@ -3650,7 +3653,7 @@ async function checkin({ id }) {
   }
   const d = decorate(m, today, await subsMap());
   const [passes, recent, photo] = await Promise.all([
-    supabase.from('crm_passes').select('product_name,category,status,ends_on,remaining_count,total_count').eq('member_id', id).in('status', ['사용 중', '예정', '홀딩']),
+    supabase.from('crm_passes').select('product_name,category,status,ends_on,remaining_count,total_count,trainer').eq('member_id', id).in('status', ['사용 중', '예정', '홀딩']),
     supabase.from('crm_attendance').select('checked_at').eq('member_id', id).gte('checked_at', new Date(Date.now() - 31 * DAY).toISOString()).order('checked_at', { ascending: false }),
     photoUrl(m.photo_path),
   ]);
@@ -3691,7 +3694,8 @@ async function checkin({ id }) {
     // 오늘 입실한 회원 수 (하루 한 명은 한 번만) + 직원 폰 알림 — 서울 서버에서는 태블릿에 먼저 대답하고 뒤에서
     await later((async () => {
       const dc = await supabase.from('crm_members').select('id', { count: 'exact', head: true }).eq('last_attended_on', today);
-      await pushSend(checkinMessage(m.name, { ...out, day_total: dc.error ? null : dc.count })); // 10분 안에 또 찍은 건 안 보냄
+      const tr = new Set([m.trainer, ...pt.map((p) => p.trainer)].map(trKey).filter(Boolean)); // 프리 트레이너 폰은 담당 회원 입실만 받는다
+      await pushSend(checkinMessage(m.name, { ...out, day_total: dc.error ? null : dc.count }), null, tr); // 10분 안에 또 찍은 건 안 보냄
     })());
   }
   return [200, out];
@@ -3824,7 +3828,7 @@ async function photoUpload({ id, image }) {
 // 직원에서 빼거나, 직책을 바꾸거나, 비밀번호를 새로 정하면 그 사람의 로그인은 바로 풀린다.
 const VIEW_PINS_KEY = 'view_pins', VIEW_FAIL_KEY = 'view_fail';
 const isViewRole = (r) => /프리/.test(r || '');
-const VIEW_OK = ['rev', 'viewMe', 'members', 'member', 'memberAttendance', 'inquiryList', 'ptBoard', 'lockerBoard', 'staffList', 'dashboard'];
+const VIEW_OK = ['rev', 'viewMe', 'members', 'member', 'memberAttendance', 'lockerBoard', 'staffList', 'dashboard', 'pushKey', 'pushWho', 'pushSubscribe', 'pushTest']; // 문의·PT 목록은 안 보여 준다. 알림은 본인 폰으로만
 const vpHash = (pin) => { const salt = crypto.randomBytes(12).toString('base64url'); return `${salt}$${crypto.scryptSync(String(pin), salt, 32).toString('base64url')}`; };
 const vpMatch = (pin, h) => { const [salt, key] = String(h || '').split('$'); if (!salt || !key) return false; const a = crypto.scryptSync(String(pin), salt, 32), b = Buffer.from(key, 'base64url'); return a.length === b.length && crypto.timingSafeEqual(a, b); };
 const vpTag = (h) => crypto.createHash('sha256').update(String(h)).digest('base64url').slice(0, 12);
@@ -3962,6 +3966,7 @@ export default async function handler(req, res) {
   // 프리 트레이너(보기 전용): 사람 탭에서 보는 요청만. 고치는 요청·매출은 막는다
   if (who.view && !VIEW_OK.includes(params.action)) return res.status(403).json({ error: '보기 전용 계정이라 고칠 수 없어요' });
   if (params.action === 'viewMe') return res.status(200).json({ view: !!who.view, name: who.name || null });
+  if (who.view && params.action === 'pushSubscribe') params = { ...params, staff: who.name, pin: undefined }; // 프리 트레이너 폰 = 본인 이름으로만 등록
   try {
     const t0 = Date.now();
     if (params.rev) seeRev(params.rev); // 화면이 알고 있는 '바뀐 시각'이 더 새로우면, 기억해 둔 목록을 비우고 새로 읽는다
