@@ -2876,7 +2876,7 @@ async function holdStart({ member_id, starts_on, days, reason, locker, staff }) 
   return member({ id: member_id });
 }
 // 홀딩 풀기: 오늘부터 다시 이용. 안 쓴 날수만큼 끝나는 날을 다시 당긴다 (아직 시작 전이면 전부 취소)
-async function holdEnd({ member_id, staff }) {
+async function holdEnd({ member_id, staff, auto }) {
   if (!member_id) return [400, { error: '필수 정보 누락' }];
   const C = await holdContext(member_id), today = C.today, who = staff ? String(staff).slice(0, 20) : null;
   const open = C.open.filter((h) => h.ends_on); // 끝나는 날이 없는 옛 홀딩은 날짜를 모르니 상태만 푼다
@@ -2893,7 +2893,38 @@ async function holdEnd({ member_id, staff }) {
   for (const l of C.lockers.filter((x) => x.status === '홀딩')) { const u = await supabase.from('crm_locker_assignments').update({ status: '사용 중', ends_on: l.ends_on && back ? addDaysYMD(l.ends_on, -back) : l.ends_on }).eq('id', l.id); if (u.error) throw u.error; }
   const um = await supabase.from('crm_members').update({ holding: false }).eq('id', member_id); if (um.error) throw um.error;
   await syncMemberEnd(member_id, { allowEarlier: true });
-  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: back ? `홀딩 풀기 · 안 쓴 ${back}일은 끝나는 날에서 다시 당겼어요` : '홀딩 풀기', staff_name: who });
+  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `${auto ? '입실해서 자동으로 ' : ''}홀딩 풀기${back ? ` · 안 쓴 ${back}일은 끝나는 날에서 다시 당겼어요` : ''}`, staff_name: who });
+  clearCache();
+  return member({ id: member_id });
+}
+// 홀딩 고치기: 시작일·끝나는 날·사유를 바꾼다. 늘어나거나 줄어든 날수만큼 이용권(·락커) 끝나는 날도 같이 옮긴다
+async function holdEdit({ member_id, starts_on, ends_on, reason, locker, staff }) {
+  if (!member_id) return [400, { error: '필수 정보 누락' }];
+  const C = await holdContext(member_id), today = C.today, who = staff ? String(staff).slice(0, 20) : null;
+  const open = C.open.filter((h) => h.ends_on);
+  if (!open.length) return [400, { error: '고칠 홀딩이 없어요' }];
+  const h0 = open.slice().sort((a, b) => a.starts_on.localeCompare(b.starts_on))[0];
+  const s1 = starts_on || h0.starts_on, e1 = ends_on || h0.ends_on;
+  if (!isDate(s1) || !isDate(e1)) return [400, { error: '날짜를 다시 확인해주세요' }];
+  if (e1 < s1) return [400, { error: '끝나는 날이 시작일보다 빨라요' }];
+  if (e1 < today) return [400, { error: '끝나는 날이 지났어요. 끝내려면 홀딩 풀기를 써주세요' }];
+  if (s1 < addDaysYMD(today, -90) || s1 > addDaysYMD(today, 60)) return [400, { error: '시작일은 지난 90일부터 앞으로 60일 사이에서 골라주세요' }];
+  const len0 = daysBetween(h0.starts_on, h0.ends_on) + 1, len1 = daysBetween(s1, e1) + 1, delta = len1 - len0;
+  if (len1 > 180) return [400, { error: '홀딩은 한 번에 180일까지예요' }];
+  const why = reason === undefined ? undefined : (String(reason || '').trim().slice(0, 100) || null);
+  if (s1 === h0.starts_on && e1 === h0.ends_on && (why === undefined || why === (h0.reason || null))) return [400, { error: '바뀐 게 없어요' }];
+  const started = s1 <= today;
+  for (const h of open) {
+    const u = await supabase.from('crm_holds').update({ starts_on: s1, ends_on: e1, ...(why !== undefined ? { reason: why } : {}) }).eq('id', h.id); if (u.error) throw u.error;
+    const p = C.passes.find((x) => x.id === h.pass_id); if (!p) continue;
+    const st = started ? (p.status === '사용 중' ? '홀딩' : p.status) : (p.status === '홀딩' ? (p.starts_on && p.starts_on > today ? '예정' : '사용 중') : p.status);
+    const up = await supabase.from('crm_passes').update({ ...(p.ends_on && delta ? { ends_on: addDaysYMD(p.ends_on, delta) } : {}), status: st }).eq('id', p.id); if (up.error) throw up.error;
+  }
+  const lks = locker ? C.lockers.filter((l) => l.ends_on) : C.lockers.filter((l) => l.status === '홀딩' && l.ends_on);
+  for (const l of lks) { const u = await supabase.from('crm_locker_assignments').update({ ...(delta ? { ends_on: addDaysYMD(l.ends_on, delta) } : {}), status: started ? '홀딩' : '사용 중' }).eq('id', l.id); if (u.error) throw u.error; }
+  const um = await supabase.from('crm_members').update({ holding: started }).eq('id', member_id); if (um.error) throw um.error;
+  await syncMemberEnd(member_id, { allowEarlier: true });
+  await supabase.from('crm_events').insert({ member_id, kind: '홀딩', body: `홀딩 수정 · ${mdK(h0.starts_on)} ~ ${mdK(h0.ends_on)} (${len0}일) → ${mdK(s1)} ~ ${mdK(e1)} (${len1}일)${delta ? ` · 끝나는 날 ${delta > 0 ? '+' : ''}${delta}일` : ''}${why !== undefined && why !== (h0.reason || null) ? ` · 사유: ${why || '없음'}` : ''}`, staff_name: who });
   clearCache();
   return member({ id: member_id });
 }
@@ -3554,6 +3585,13 @@ async function checkin({ id }) {
   const { data: m, error } = await supabase.from('crm_members').select('id,name,phone,stage,holding,ends_on,first_started_on,last_attended_on,total_visits,photo_path,subscriber_id').eq('id', id).maybeSingle();
   if (error) throw error;
   if (!m) return [404, { error: '회원을 찾을 수 없어요' }];
+  // 홀딩 중인 회원이 입실하면 홀딩을 풀고(안 쓴 날은 끝나는 날에서 당김) 그대로 입실시킨다
+  if (m.holding) {
+    const [hc, hb] = await holdEnd({ member_id: id, staff: '입실', auto: true });
+    if (hc !== 200) { const u = await supabase.from('crm_members').update({ holding: false }).eq('id', id); if (u.error) throw u.error; } // 홀딩 기록 없이 표시만 남아 있던 경우
+    await later(pushSend({ title: `${m.name}님 홀딩 중 입실 · ${hhmm()}`, body: '입실해서 홀딩을 자동으로 풀었어요. 안 쓴 날은 끝나는 날에서 당겼어요', tag: `hold-${id}` }));
+    return checkin({ id });
+  }
   const d = decorate(m, today, await subsMap());
   const [passes, recent, photo] = await Promise.all([
     supabase.from('crm_passes').select('product_name,category,status,ends_on,remaining_count,total_count').eq('member_id', id).in('status', ['사용 중', '예정', '홀딩']),
@@ -3793,14 +3831,14 @@ async function tokenOk(tk) {
   return who;
 }
 
-const ACTIONS = { rev, subAttend, subAttendStats, subPhotos, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, holdAdd, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { rev, subAttend, subAttendStats, subPhotos, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, holdAdd, holdEdit, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, viewPinSet, viewMe: async () => [200, {}], taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 // ---------- 다른 기기에도 바로 보이게: '마지막으로 바뀐 시각' ----------
 // 회원·이용권·출석·락커·할 일처럼 화면에 보이는 것이 바뀌는 요청이 끝나면 바뀐 시각을 DB에 한 줄 남긴다.
 // 열려 있는 CRM 화면은 10초마다 이 시각만 가볍게 묻고(rev), 달라졌으면 보고 있던 화면을 조용히 다시 불러온다.
 // 서버 여러 대가 저마다 잠깐 기억해 둔 목록도, 더 새로운 시각을 보는 순간 비운다.
-const CHANGES = new Set(['contactUpdate', 'holdStart', 'holdEnd', 'holdAdd', 'passExtend', 'memberInfo', 'passRefund', 'crewPay', 'lockerReclaim', 'lockerPlace', 'lockerCode', 'lockerMove', 'memberMemo', 'attendAdd', 'attendRemove', 'eventDelete', 'eventEdit',
+const CHANGES = new Set(['contactUpdate', 'holdStart', 'holdEnd', 'holdAdd', 'holdEdit', 'passExtend', 'memberInfo', 'passRefund', 'crewPay', 'lockerReclaim', 'lockerPlace', 'lockerCode', 'lockerMove', 'memberMemo', 'attendAdd', 'attendRemove', 'eventDelete', 'eventEdit',
   'kioskRegister', 'checkin', 'photoUpload', 'staffPunch', 'staffAttendanceSave', 'taskDone', 'taskUndo', 'subLink', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'ptSession', 'ptAssign', 'ptSetLeft', 'passUpdate', 'paymentMethod', 'taskSnooze', 'register', 'registerUndo', 'subLocker']);
 let REV_SEEN = 0;
 function seeRev(t) { t = Number(t) || 0; if (t > REV_SEEN && t < Date.now() + 60000) { REV_SEEN = t; clearCache(); } }
