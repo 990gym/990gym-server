@@ -21,7 +21,7 @@ const digitsOf = (p) => String(p || '').replace(/\D/g, '');
 async function subsMap() { return memo('subs', 180000, subsMapRaw); }
 async function subsMapRaw() {
   const [subs, bj, linked] = await Promise.all([
-    supabase.from('subscribers').select('id,name,phone,plan,addons,status,next_billing_date,cancelled_at,paused_at,created_at').order('created_at', { ascending: true }),
+    supabase.from('subscribers').select('id,name,phone,plan,addons,status,next_billing_date,cancelled_at,paused_at,pause_from_date,created_at').order('created_at', { ascending: true }),
     selectAll(() => supabase.from('crm_passes').select('member_id').in('status', ['사용 중', '예정', '홀딩']).ilike('product_name', '%구독%')),
     supabase.from('crm_members').select('subscriber_id').not('subscriber_id', 'is', null),
   ]);
@@ -55,7 +55,13 @@ function subState(sub, today, m, S) {
     if (m && S && S.bj.has(m.id) && (!m.ends_on || daysBetween(m.ends_on, today) <= 10)) return { kind: '구독 중', next: m.ends_on, unlinked: true };
     return null;
   }
-  if (sub.status === 'active') return { kind: sub.paused_at ? '쉬어가기' : '구독 중', next: sub.next_billing_date };
+  // 쉬어가기: 홈페이지에서 걸면 status 'paused' + 쉬기 시작하는 날(pause_from_date). 그 전까지는 이미 결제한 기간이라 그대로 구독 중
+  if (sub.status === 'paused' || (sub.status === 'active' && sub.paused_at)) {
+    const from = sub.pause_from_date ? String(sub.pause_from_date).slice(0, 10) : null;
+    if (from && from > today) return { kind: '구독 중', next: sub.next_billing_date, pauseFrom: from };
+    return { kind: '쉬어가기', next: sub.next_billing_date };
+  }
+  if (sub.status === 'active') return { kind: '구독 중', next: sub.next_billing_date };
   if (sub.status === 'payment_failed') return { kind: '결제 실패', end: sub.next_billing_date };
   if (sub.status === 'cancelled') return { kind: '해지 신청', end: sub.next_billing_date };
   return null;
@@ -130,7 +136,7 @@ function decorate(m0, today, subs) {
     ...m,
     holding: m.holding || (ss && ss.kind === '쉬어가기') || false,
     stage,
-    sub: ss ? ss.kind : null, next_billing: live ? ss.next : null, sub_linked: ss ? !ss.unlinked : false,
+    sub: ss ? ss.kind : null, next_billing: live ? ss.next : null, sub_linked: ss ? !ss.unlinked : false, pause_from: (ss && ss.pauseFrom) || null,
     // 월구독 이름은 구독 서버의 플랜으로 보여 준다 (다른 작업에서 넣은 변경을 그대로 유지)
     sub_plan: ss && !ss.unlinked && sb && sb.plan ? sb.plan : null, sub_end: (ss && !live && ss.end) || null,
     days_left: live ? null : m.ends_on ? daysBetween(today, m.ends_on) : null,
@@ -3649,9 +3655,11 @@ async function checkin({ id }) {
   ]);
   if (passes.error || recent.error) throw passes.error || recent.error;
   const base = { name: m.name, photo_url: photo, needs_photo: !m.photo_path };
-  if (d.stage === '만료·이탈' || m.holding) {
-    const reason = m.holding ? '지금 홀딩 중이에요. 인포에 말씀해 주세요.' : '이용권이 끝났어요. 인포에 말씀해 주세요.';
-    await later(pushSend({ title: `⚠ ${m.name}님 입실 시도 · ${hhmm()}`, body: m.holding ? '홀딩 중인 회원이에요' : `이용권이 끝난 회원이에요${m.ends_on ? `\n종료일: ${m.ends_on}` : ''}`, tag: `att-${Date.now()}` }));
+  const rest = d.sub === '쉬어가기'; // 월구독 쉬어가기 중이면 입실을 막고 인포로 (다시 시작은 홈페이지 관리자에서 재시작일을 당긴다)
+  if (d.stage === '만료·이탈' || m.holding || rest) {
+    const back = rest && d.next_billing ? ` (${mdK(d.next_billing)}부터 다시 시작)` : '';
+    const reason = rest ? `지금 쉬어가기 중이에요${back}. 인포에 말씀해 주세요.` : m.holding ? '지금 홀딩 중이에요. 인포에 말씀해 주세요.' : '이용권이 끝났어요. 인포에 말씀해 주세요.';
+    await later(pushSend({ title: `⚠ ${m.name}님 입실 시도 · ${hhmm()}`, body: rest ? `월구독 쉬어가기 중인 회원이에요${back}` : m.holding ? '홀딩 중인 회원이에요' : `이용권이 끝난 회원이에요${m.ends_on ? `\n종료일: ${m.ends_on}` : ''}`, tag: `att-${Date.now()}` }));
     return [200, { ...base, blocked: true, reason }];
   }
 
