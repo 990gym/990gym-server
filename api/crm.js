@@ -3334,6 +3334,8 @@ async function member({ id }) {
     member: { ...dm, photo_url: await photoUrl(photo_path),
       subscription: sb ? { id: sb.id, name: sb.name, plan: sb.plan, addons: sb.addons || [], status: sb.status, next_billing_date: sb.next_billing_date, phone4: digitsOf(sb.phone).slice(-4), linked: safe.subscriber_id === sb.id } : null },
     passes: passes.data, payments: payments.data,
+    // 끝난 홀딩까지 이용권별 기록 (브로제이에서 옮긴 홀딩은 이력 칸에 안 남아 있어서 여기서 보여 준다)
+    hold_log: await (async () => { const ids = (passes.data || []).map((p) => p.id); if (!ids.length) return []; const r = await supabase.from('crm_holds').select('pass_id,starts_on,ends_on,reason').in('pass_id', ids).order('starts_on', { ascending: true }); return r.error ? [] : r.data || []; })(),
     lockers: lockers.data.map(({ lock_code, ...l }) => l),
     lockerPending: lockerPendingOf(passes.data, lockers.data, today), lockerCodes,
     inquiries: inquiries.data, events: events.data, weeks, attTotal: att.data.length, monthVisits: att.data.filter((x) => kstDate(x.checked_at).slice(0, 7) === today.slice(0, 7)).length,
