@@ -562,8 +562,9 @@ async function dashboardRaw() {
   try {
     const wm = await supabase.from('crm_staff_attendance').select('id,staff_id,work_date,in_at').is('out_at', null).lt('work_date', today).gte('work_date', iso2(Date.parse(today) - 14 * DAY));
     if (!wm.error && wm.data && wm.data.length) {
-      const nm = Object.fromEntries(((await supabase.from('crm_staff').select('id,name')).data || []).map((x) => [x.id, x.name]));
-      workMissing = wm.data.map((r) => ({ id: r.id, name: nm[r.staff_id] || '-', day: r.work_date, in: kstHM(r.in_at) })).sort((a, b) => b.day.localeCompare(a.day));
+      const sl = (await supabase.from('crm_staff').select('id,name,role')).data || [];
+      const nm = Object.fromEntries(sl.map((x) => [x.id, x.name])), free = new Set(sl.filter((x) => isViewRole(x.role)).map((x) => x.id)); // 프리 트레이너는 출근만 찍는다 → 퇴근 미기록으로 안 띄운다
+      workMissing = wm.data.filter((r) => !free.has(r.staff_id)).map((r) => ({ id: r.id, name: nm[r.staff_id] || '-', day: r.work_date, in: kstHM(r.in_at) })).sort((a, b) => b.day.localeCompare(a.day));
     }
   } catch (e) { workMissing = []; }
   const thisMonthLapsed = all.filter((m) => m.stage === '만료·이탈' && m.ends_on && m.ends_on.slice(0, 7) === month).length;
@@ -3733,6 +3734,15 @@ async function staffPunch({ phone }) {
   }
   const lastOut = list.filter((r) => r.out_at).map((r) => Date.parse(r.out_at)).sort().pop() || 0;
   let kind, at = new Date(now).toISOString(), dup = false;
+  // 프리 트레이너: 출근만 찍는다. 그날 이미 찍었으면 다시 눌러도 퇴근이 아니라 '출근(이미 찍음)'
+  if (isViewRole(s.role)) {
+    const td = list.find((r) => r.in_at && kstDate(r.in_at) === today);
+    if (td) return [200, { name: s.name, role: s.role || null, kind: '출근', at: td.in_at, dup: true, worked_min: 0 }];
+    const ins = await supabase.from('crm_staff_attendance').insert({ staff_id: s.id, work_date: today, in_at: at, via: '태블릿' });
+    if (ins.error) throw ins.error;
+    await later(pushToLeads({ title: `${s.name}님 출근 · ${kstHM(at)}`, body: s.role || '프리 트레이너', tag: `work-${now}` }));
+    return [200, { name: s.name, role: s.role || null, kind: '출근', at, dup: false, worked_min: 0 }];
+  }
   if (open && now - Date.parse(open.in_at) < 2 * 60000) { kind = '출근'; at = open.in_at; dup = true; }
   else if (!open && lastOut && now - lastOut < 2 * 60000) { kind = '퇴근'; at = new Date(lastOut).toISOString(); dup = true; }
   else if (open) {
@@ -3770,7 +3780,8 @@ async function staffAttendance({ month }) {
   ]);
   if (st.error || rows.error) throw st.error || rows.error;
   const byId = Object.fromEntries(st.data.map((x) => [x.id, x]));
-  const recs = rows.data.map((r) => ({ ...r, name: (byId[r.staff_id] || {}).name || '-', minutes: minsOf(r), missing: !r.out_at && r.work_date < today, working: !r.out_at && r.work_date === today }));
+  const freeOf = (r) => isViewRole((byId[r.staff_id] || {}).role); // 프리 트레이너는 출근만: 퇴근 미기록·근무 중으로 안 친다
+  const recs = rows.data.map((r) => ({ ...r, name: (byId[r.staff_id] || {}).name || '-', minutes: minsOf(r), missing: !r.out_at && r.work_date < today && !freeOf(r), working: !r.out_at && r.work_date === today && !freeOf(r), in_only: freeOf(r) }));
   const staff = st.data.filter((x) => (x.active && x.phone) || recs.some((r) => r.staff_id === x.id)).map((x) => {
     const mine = recs.filter((r) => r.staff_id === x.id);
     return { id: x.id, name: x.name, role: x.role, phone: x.phone, active: x.active, days: new Set(mine.map((r) => r.work_date)).size, minutes: mine.reduce((a, r) => a + r.minutes, 0), missing: mine.filter((r) => r.missing).length, working: mine.some((r) => r.working) };
