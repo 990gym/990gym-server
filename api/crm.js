@@ -570,6 +570,7 @@ async function dashboardRaw() {
   const thisMonthLapsed = all.filter((m) => m.stage === '만료·이탈' && m.ends_on && m.ends_on.slice(0, 7) === month).length;
   return [200, {
     today, now: new Date().toISOString(),
+    staffLeft: ((await supabase.from('crm_staff').select('name').eq('active', false)).data || []).map((x) => x.name), // 퇴사한 직원 이름 (담당 칸에 '퇴사' 표시)
     snapshotAt: snap.data[0] ? snap.data[0].created_at : null, lastPayDay: lastPay || null,
     totals: {
       members: totalCount.count, active: active.length, holding: active.filter((m) => m.holding).length,
@@ -2430,7 +2431,10 @@ async function staffList() {
   const [{ data, error }, roles, meta, pins] = await Promise.all([supabase.from('crm_staff').select('id,name,role,active,phone').eq('active', true).order('created_at'), getRoles(), staffMeta(), settingObj(VIEW_PINS_KEY)]);
   if (error) throw error;
   const list = data.map((x) => (isViewRole(x.role) ? { ...x, view_pin: !!pins[x.id] } : x)); // 프리 트레이너: 로그인 비밀번호를 정했는지
-  return [200, { staff: sortStaff(list, meta.order), roles, roleColors: roleColorsOf(roles, meta.colors), colorNames: ROLE_COLORS }];
+  // 퇴사한 직원: 명단에서만 숨기고 기록은 그대로. 퇴사일은 설정(staff_left)에 둔다
+  const [gone, leftOn] = await Promise.all([supabase.from('crm_staff').select('id,name,role').eq('active', false).order('created_at'), settingObj('staff_left')]);
+  const left = (gone.data || []).map((x) => ({ id: x.id, name: x.name, role: x.role, left_on: leftOn[x.id] || null })).sort((a, b) => String(b.left_on || '').localeCompare(String(a.left_on || '')));
+  return [200, { staff: sortStaff(list, meta.order), left, roles, roleColors: roleColorsOf(roles, meta.colors), colorNames: ROLE_COLORS }];
 }
 async function staffOrder({ ids }) {
   if (!Array.isArray(ids) || ids.length > 100) return [400, { error: '순서가 맞지 않아요' }];
@@ -2495,6 +2499,21 @@ async function staffRemove({ id }) {
   if (!id) return [400, { error: '필수 정보 누락' }];
   const { error } = await supabase.from('crm_staff').update({ active: false }).eq('id', id);
   if (error) throw error;
+  const lo = await settingObj('staff_left'); lo[id] = todayKST(); // 퇴사일 기록 (명단에서만 빠지고 기록은 남는다)
+  await supabase.from('crm_settings').upsert({ key: 'staff_left', value: lo, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+  return staffList();
+}
+// 퇴사 처리한 직원을 다시 명단에 넣기
+async function staffRestore({ id }) {
+  if (!id) return [400, { error: '필수 정보 누락' }];
+  const s = await supabase.from('crm_staff').select('id,name').eq('id', id).maybeSingle();
+  if (s.error) throw s.error; if (!s.data) return [404, { error: '직원을 찾지 못했어요' }];
+  const dup = await supabase.from('crm_staff').select('id').eq('name', s.data.name).eq('active', true).maybeSingle();
+  if (dup.data) return [409, { error: `같은 이름(${s.data.name})이 이미 명단에 있어요` }];
+  const { error } = await supabase.from('crm_staff').update({ active: true }).eq('id', id);
+  if (error) throw error;
+  const lo = await settingObj('staff_left'); delete lo[id];
+  await supabase.from('crm_settings').upsert({ key: 'staff_left', value: lo, updated_at: new Date().toISOString() }, { onConflict: 'key' });
   return staffList();
 }
 async function rolesSave({ roles }) {
@@ -3907,7 +3926,7 @@ async function tokenOk(tk) {
 }
 
 const ACTIONS = { rev, subAttend, subAttendStats, subPhotos, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, holdAdd, holdEdit, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
-  taskDone, taskUndo, staffList, staffAdd, staffRemove, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, viewPinSet, viewMe: async () => [200, {}], taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
+  taskDone, taskUndo, staffList, staffAdd, staffRemove, staffRestore, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, viewPinSet, viewMe: async () => [200, {}], taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 // ---------- 다른 기기에도 바로 보이게: '마지막으로 바뀐 시각' ----------
 // 회원·이용권·출석·락커·할 일처럼 화면에 보이는 것이 바뀌는 요청이 끝나면 바뀐 시각을 DB에 한 줄 남긴다.
@@ -3926,7 +3945,7 @@ async function rev() {
   seeRev(t);
   return [200, { t }];
 }
-const WRITES = ['viewPinSet', 'checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
+const WRITES = ['viewPinSet', 'checkin', 'photoUpload', 'taskDone', 'taskUndo', 'staffAdd', 'staffUpdate', 'staffRemove', 'staffRestore', 'financeSave', 'subLink', 'rolesSave', 'memoAdd', 'inquiryAdd', 'inquiryUpdate', 'msgRulesSave', 'ptSession', 'ptAssign', 'ptSetLeft', 'notionSync', 'passUpdate', 'paymentMethod', 'staffOrder', 'roleColor', 'taskSnooze', 'pushSubscribe', 'pushTest', 'register', 'registerUndo', 'subLocker', 'reportPush'];
 
 export default async function handler(req, res) {
   cors(req, res);
