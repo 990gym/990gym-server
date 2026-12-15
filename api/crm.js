@@ -423,6 +423,7 @@ async function subListRaw() {
     if (used.has(sb.id)) return;
     const ss = subState(sb, today); if (!ss) return;
     if (ss.kind === '해지 신청' && ss.end && ss.end < today) return;
+    if (ss.kind === '결제 실패' && ss.end && daysBetween(ss.end, today) > 14) return; // 2주 넘게 결제가 안 된 구독은 끊긴 것으로 (회원 쪽도 만료·이탈로 본다)
     rows.push({ member_id: null, name: sb.name, phone: sb.phone, stage: null, last_attended_on: null, days_absent: null, month_visits: 0, id: sb.id, plan: sb.plan || null, addons: Array.isArray(sb.addons) ? sb.addons : sb.addons ? [sb.addons] : [], monthly_price: sb.monthly_price || null, promo: sb.promo || null, start: (sb.start_date || sb.created_at || '').slice(0, 10) || null, status: ss.kind, next: ss.next || ss.end || null, pause_from: ss.pauseFrom || null, cancelled_at: sb.cancelled_at ? String(sb.cancelled_at).slice(0, 10) : null, resume_msg_sent: !!sb.resume_msg_sent_at });
   });
   const ord = { '결제 실패': 0, '쉬어가기': 1, '구독 중': 2, '해지 신청': 3 };
