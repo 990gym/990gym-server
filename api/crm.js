@@ -21,7 +21,7 @@ const digitsOf = (p) => String(p || '').replace(/\D/g, '');
 async function subsMap() { return memo('subs', 180000, subsMapRaw); }
 async function subsMapRaw() {
   const [subs, bj, linked] = await Promise.all([
-    supabase.from('subscribers').select('id,name,phone,plan,addons,status,next_billing_date,cancelled_at,paused_at,pause_from_date,created_at').order('created_at', { ascending: true }),
+    supabase.from('subscribers').select('id,name,phone,plan,addons,status,next_billing_date,cancelled_at,paused_at,pause_from_date,created_at,start_date,monthly_price,promo,resume_msg_sent_at').order('created_at', { ascending: true }),
     selectAll(() => supabase.from('crm_passes').select('member_id').in('status', ['사용 중', '예정', '홀딩']).ilike('product_name', '%구독%')),
     supabase.from('crm_members').select('subscriber_id').not('subscriber_id', 'is', null),
   ]);
@@ -139,6 +139,8 @@ function decorate(m0, today, subs) {
     sub: ss ? ss.kind : null, next_billing: live ? ss.next : null, sub_linked: ss ? !ss.unlinked : false, pause_from: (ss && ss.pauseFrom) || null,
     // 월구독 이름은 구독 서버의 플랜으로 보여 준다 (다른 작업에서 넣은 변경을 그대로 유지)
     sub_plan: ss && !ss.unlinked && sb && sb.plan ? sb.plan : null, sub_end: (ss && !live && ss.end) || null,
+    // 월구독 상세 (보기만): 플랜·애드온·월 금액·시작일 — 바꾸는 건 홈페이지 관리자에서
+    sub_detail: ss && !ss.unlinked && sb ? { id: sb.id, plan: sb.plan || null, addons: Array.isArray(sb.addons) ? sb.addons : sb.addons ? [sb.addons] : [], monthly_price: sb.monthly_price || null, promo: sb.promo || null, start: (sb.start_date || sb.created_at || '').slice(0, 10) || null, status: ss.kind, next: ss.next || ss.end || null, pause_from: ss.pauseFrom || null, cancelled_at: sb.cancelled_at ? String(sb.cancelled_at).slice(0, 10) : null, resume_msg_sent: !!sb.resume_msg_sent_at } : null,
     days_left: live ? null : m.ends_on ? daysBetween(today, m.ends_on) : null,
     days_absent: m.last_attended_on ? daysBetween(m.last_attended_on, today) : null,
   };
@@ -351,6 +353,12 @@ function buildTasks(all, today, inGym, passByMember) {
   const lastTxt = (m) => (m.last_attended_on ? (m.days_absent === 0 ? '오늘 출석' : m.days_absent === 1 ? '어제 출석' : `마지막 출석 ${+m.last_attended_on.slice(5, 7)}.${+m.last_attended_on.slice(8)}`) : '방문 기록 없음');
   for (const m of all) {
     const base = { member_id: m.id, name: m.name, phone: m.phone, in_gym: inGym[m.id] || null };
+    // 쉬어가기가 3일 안에 끝나는 분: 다시 시작(결제) 전에 미리 안내 (관리자 페이지에서 이미 안내 문자를 보냈으면 안 띄운다)
+    if (m.sub === '쉬어가기' && m.next_billing && !(m.sub_detail && m.sub_detail.resume_msg_sent)) {
+      const d = daysBetween(today, m.next_billing);
+      if (d >= 0 && d <= 3) out.push({ ...base, key: `subr:${m.id}:${m.next_billing}`, kind: '쉬어가기', stage: m.stage, ends_on: m.next_billing, tag: d === 0 ? '오늘 다시 시작' : `재시작 D-${d}`,
+        title: d === 0 ? '쉬어가기가 오늘 끝나요 · 자동결제' : `쉬어가기가 ${d}일 뒤 끝나요 · 자동결제`, sub: [`${+m.next_billing.slice(5, 7)}.${+m.next_billing.slice(8)}부터 다시 이용`, `월구독 ${m.sub_plan || ''}`.trim()], action: '복귀 안내 문자', group: '지금 바로' });
+    }
     if (m.sub === '결제 실패' && m.stage === '만료 예정') {
       out.push({ ...base, key: `pay:${m.id}:${m.ends_on}`, kind: '결제 실패', stage: '만료 예정', tag: '결제 실패',
         title: '월구독 카드 결제가 실패했어요', sub: ['월구독', lastTxt(m)], action: '카드 변경 안내', group: '지금 바로' });
@@ -395,6 +403,32 @@ function buildTasks(all, today, inGym, passByMember) {
 
 // ---------- 대시보드 ----------
 async function dashboard() { return memo('dashboard', 20000, dashboardRaw); }
+// 월구독 목록 (보기만): 홈페이지 구독 상태를 회원과 맞춰서 보여 준다. 바꾸는 건 홈페이지 관리자에서
+async function subList() { return memo('subList', 60000, subListRaw); }
+async function subListRaw() {
+  const today = todayKST();
+  const [S, members, att] = await Promise.all([
+    subsMap(),
+    selectAll(() => supabase.from('crm_members').select(MEMBER_COLS).neq('stage', '만료·이탈')),
+    supabase.from('crm_attendance').select('member_id,checked_at').gte('checked_at', new Date(Date.parse(`${today.slice(0, 7)}-01T00:00:00+09:00`)).toISOString()),
+  ]);
+  const monthVisits = {}; (att.data || []).forEach((a) => { monthVisits[a.member_id] = (monthVisits[a.member_id] || 0) + 1; });
+  const used = new Set(), rows = [];
+  members.forEach((m0) => {
+    const m = decorate(m0, today, S); if (!m.sub || !m.sub_detail) return; used.add(m.sub_detail.id);
+    rows.push({ member_id: m.id, name: m.name, phone: m.phone, stage: m.stage, last_attended_on: m.last_attended_on, days_absent: m.days_absent, month_visits: monthVisits[m.id] || 0, ...m.sub_detail });
+  });
+  // 회원과 아직 안 맞춰진 홈페이지 구독 (이름·번호가 달라서 못 찾은 경우): 목록 맨 아래에 '회원 미연결'로
+  Object.values(S.byId).forEach((sb) => {
+    if (used.has(sb.id)) return;
+    const ss = subState(sb, today); if (!ss) return;
+    if (ss.kind === '해지 신청' && ss.end && ss.end < today) return;
+    rows.push({ member_id: null, name: sb.name, phone: sb.phone, stage: null, last_attended_on: null, days_absent: null, month_visits: 0, id: sb.id, plan: sb.plan || null, addons: Array.isArray(sb.addons) ? sb.addons : sb.addons ? [sb.addons] : [], monthly_price: sb.monthly_price || null, promo: sb.promo || null, start: (sb.start_date || sb.created_at || '').slice(0, 10) || null, status: ss.kind, next: ss.next || ss.end || null, pause_from: ss.pauseFrom || null, cancelled_at: sb.cancelled_at ? String(sb.cancelled_at).slice(0, 10) : null, resume_msg_sent: !!sb.resume_msg_sent_at });
+  });
+  const ord = { '결제 실패': 0, '쉬어가기': 1, '구독 중': 2, '해지 신청': 3 };
+  rows.sort((a, b) => (ord[a.status] ?? 9) - (ord[b.status] ?? 9) || String(a.next || '').localeCompare(String(b.next || '')));
+  return [200, { today, rows }];
+}
 async function dashboardRaw() {
   const today = todayKST();
   const month = today.slice(0, 7);
@@ -593,9 +627,9 @@ async function dashboardRaw() {
 }
 
 // ---------- 할 일 완료 ----------
-const TASK_KEY = /^(exp|pay|abs14|abs30|abs90|nov|new|back|lapse|inq|lockx|locke|holde|rv):[0-9a-f-]{36}:[0-9-]{0,10}$/;
+const TASK_KEY = /^(exp|pay|abs14|abs30|abs90|nov|new|back|lapse|inq|lockx|locke|holde|subr|rv):[0-9a-f-]{36}:[0-9-]{0,10}$/;
 const TASK_RESULTS = ['연락 완료', '문자 보냄', '직접 만남', '재등록 의사 있음', '거절', '안 받음'];
-const TASK_LABEL = { exp: '재등록 안내', pay: '결제 실패 안내', abs14: '미출석 안부', abs30: '1달 미출석 연락', abs90: '3달 미출석 연락', nov: '첫 방문 연락', new: '신규 안부', back: '복귀 안부', lapse: '복귀 안내', inq: '리턴 연락', lockx: '락커 정리', locke: '락커 연장 안내', holde: '홀딩 복귀 안내', rv: '방문 약속 연락' };
+const TASK_LABEL = { exp: '재등록 안내', pay: '결제 실패 안내', abs14: '미출석 안부', abs30: '1달 미출석 연락', abs90: '3달 미출석 연락', nov: '첫 방문 연락', new: '신규 안부', back: '복귀 안부', lapse: '복귀 안내', inq: '리턴 연락', lockx: '락커 정리', locke: '락커 연장 안내', holde: '홀딩 복귀 안내', subr: '쉬어가기 복귀 안내', rv: '방문 약속 연락' };
 async function taskSnooze({ key, staff, days = 1 }) {
   if (!TASK_KEY.test(String(key || ''))) return [400, { error: '할 일 정보가 맞지 않아요' }];
   const name = String(staff || '').trim();
@@ -1240,6 +1274,7 @@ const SMS_DEFAULT = [
   { key: 'back', title: '복귀 · 다시 오신 분', body: '{이름}님, 990짐이에요. 다시 등록해 주셔서 감사해요. 아직 못 뵌 것 같아 연락드려요. 편한 날 오시면 반갑게 인사드릴게요.' },
   { key: 'lock_soon', title: '락커 만료 예정', body: '{이름}님, 990짐이에요. 락커 이용 기간이 곧 끝나요. 계속 쓰시려면 인포에서 연장 도와드릴게요.' },
   { key: 'hold', title: '홀딩 끝나기 전 안내', body: '{이름}님, 990짐이에요. 홀딩이 {끝나는날}까지라 다음 날부터 다시 이용하실 수 있어요. 오시는 날 반갑게 맞을게요!' },
+  { key: 'resume', title: '쉬어가기 끝나기 전 안내', body: '{이름}님, 990짐이에요. 쉬어가기가 곧 끝나 {끝나는날}에 자동결제되면서 다시 시작돼요. 더 쉬고 싶으시면 홈페이지에서 재시작일을 미루실 수 있어요. 다시 뵐 날 기다릴게요!' },
   { key: 'lock', title: '락커 기간 만료', body: '{이름}님, 990짐이에요. 락커 이용 기간이 끝났어요. 연장하시거나 짐을 비워 주시면 감사하겠어요.' },
 ];
 async function smsMap() {
@@ -1255,7 +1290,7 @@ async function smsTemplatesSave({ templates }) {
   if (error) throw error;
   return smsTemplates();
 }
-const smsKeyOf = (key, tag) => { const k = String(key).split(':')[0]; return k === 'exp' ? (/해지/.test(tag || '') ? 'cancel' : 'exp') : k === 'pay' ? 'pay' : /^abs/.test(k) ? 'abs' : k === 'nov' || k === 'new' ? 'new' : k === 'back' ? 'back' : k === 'lapse' ? 'lapse' : k === 'inq' ? 'inq' : k === 'locke' ? 'lock_soon' : k === 'holde' ? 'hold' : /^lock/.test(k) ? 'lock' : 'rv_low'; };
+const smsKeyOf = (key, tag) => { const k = String(key).split(':')[0]; return k === 'exp' ? (/해지/.test(tag || '') ? 'cancel' : 'exp') : k === 'pay' ? 'pay' : /^abs/.test(k) ? 'abs' : k === 'nov' || k === 'new' ? 'new' : k === 'back' ? 'back' : k === 'lapse' ? 'lapse' : k === 'inq' ? 'inq' : k === 'locke' ? 'lock_soon' : k === 'holde' ? 'hold' : k === 'subr' ? 'resume' : /^lock/.test(k) ? 'lock' : 'rv_low'; };
 
 // ---------- 오늘: 할 일은 한 줄 (제1원리) ----------
 // 원자 5개(고객·이용권·방문·결제·연락)에서 나온 '지금 해야 할 연락'만 남긴다.
@@ -3925,7 +3960,7 @@ async function tokenOk(tk) {
   return who;
 }
 
-const ACTIONS = { rev, subAttend, subAttendStats, subPhotos, dashboard, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, holdAdd, holdEdit, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
+const ACTIONS = { rev, subAttend, subAttendStats, subPhotos, dashboard, subList, members, member, memberAttendance, renewEngine, renewCheck, todayQueue, contactUpdate, holdStart, holdEnd, holdAdd, holdEdit, passExtend, smsTemplates, smsTemplatesSave, memberInfo, refundContext, passRefund, leadPin, kioskUpgrade, doneLog, crewPay, ledgerExport, lockerReclaim, lockerPlace, lockerCode, lockerMove, memberMemo, attendAdd, attendRemove, eventDelete, eventEdit, salesDays, lockerBoard, kioskRegister, checkinFind, checkin, photoUpload, staffPunch, staffCall, staffAttendance, staffAttendanceSave,
   taskDone, taskUndo, staffList, staffAdd, staffRemove, staffRestore, financeGet, financeSave, salesYear, subSearch, subLink, staffUpdate, rolesSave, report, memoAdd, inquiryAdd, inquiryList, inquiryUpdate, ptBoard, revenue, msgRules, msgRulesSave, ptSession, ptAssign, ptSetLeft, notionSync, passUpdate, paymentMethod, staffOrder, roleColor, viewPinSet, viewMe: async () => [200, {}], taskSnooze, reportV2, attendanceDay, pushKey, pushSubscribe, pushTest, pushWho, products, register, registerUndo, regInquiries, subLocker, reportPush };
 const KIOSK_OK = ['checkinFind', 'checkin', 'photoUpload', 'staffPunch', 'staffCall', 'kioskUpgrade'];
 // ---------- 다른 기기에도 바로 보이게: '마지막으로 바뀐 시각' ----------
